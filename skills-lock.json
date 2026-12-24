@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "ai-sdk": {
+      "commit": "f4c3032cce263d949347549d5e4d0404d63e91c5",
+      "computedHash": "dc62304b7b4f4def3be201f2e9b066c1e5f47420b38cef82c2b06b14c267dd84",
+      "skillPath": "skills/ai-sdk/SKILL.md",
+      "source": "vercel/ai",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

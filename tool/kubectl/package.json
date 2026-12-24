@@ -1,0 +1,40 @@
+{
+  "name": "@agent-tools/kubectl",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Kubernetes tools for AI SDK agents, backed by the Kubernetes API rather than a shell.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration"
+  },
+  "dependencies": {
+    "@agent-tools/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "@kubernetes/client-node": "^2.0.3",
+    "ai": "^7.1.0",
+    "zod": "^4.1.8"
+  },
+  "devDependencies": {
+    "@agent-tools/test-cluster": "workspace:*",
+    "@kubernetes/client-node": "^2.0.3",
+    "ai": "^7.1.0",
+    "zod": "^4.6.7"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@agent-tools/test-cluster",
+  "private": true,
+  "description": "Runs a real Kubernetes API server for integration tests.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}
