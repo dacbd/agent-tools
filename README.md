@@ -2,10 +2,11 @@
 
 Reusable tools for agents built with the [Vercel AI SDK](https://ai-sdk.dev). Each tool lives in its own package under `tool/<name>` and exports a setup function: pass it a connection, and it returns a set of tools to hand to an agent.
 
-| Tool                    | Setup function      | What it does                                                    |
-| ----------------------- | ------------------- | --------------------------------------------------------------- |
-| [argocd](tool/argocd)   | `setupArgocdTools`  | Deploy and inspect applications through the API of Argo CD      |
-| [kubectl](tool/kubectl) | `setupKubectlTools` | Work with a Kubernetes cluster through its API, without a shell |
+| Tool                      | Setup function       | What it does                                                         |
+| ------------------------- | -------------------- | -------------------------------------------------------------------- |
+| [argocd](tool/argocd)     | `setupArgocdTools`   | Deploy and inspect applications through the API of Argo CD           |
+| [kubectl](tool/kubectl)   | `setupKubectlTools`  | Work with a Kubernetes cluster through its API, without a shell      |
+| [opencode](tool/opencode) | `setupOpencodeTools` | Start and follow coding agents in the projects on an opencode server |
 
 All of them take the same options: `mode` decides how much an agent may change (`read_only`, `operate`, `create` or `destructive`), and `advanced` offers more than the everyday tools.
 

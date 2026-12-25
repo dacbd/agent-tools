@@ -12,10 +12,19 @@ import { setTimeout as sleep } from 'node:timers/promises';
 export class ProcessGroup {
   readonly #children: ChildProcess[] = [];
 
-  start(command: string, flags: Record<string, string>, env: Record<string, string> = {}): void {
-    const args = Object.entries(flags).map(([name, value]) => `--${name}=${value}`);
-    const child = spawn(command, args, {
+  /** Arguments are either given as they are, or as flags that become `--name=value`. */
+  start(
+    command: string,
+    args: string[] | Record<string, string>,
+    env: Record<string, string> = {},
+    cwd?: string,
+  ): void {
+    const list = Array.isArray(args)
+      ? args
+      : Object.entries(args).map(([name, value]) => `--${name}=${value}`);
+    const child = spawn(command, list, {
       stdio: ['ignore', 'ignore', 'pipe'],
+      cwd,
       env: { PATH: process.env.PATH, HOME: '/nonexistent', ...env },
     });
     let log = '';

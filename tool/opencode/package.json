@@ -1,0 +1,40 @@
+{
+  "name": "@agent-tools/opencode",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tools for AI SDK agents to start and follow coding agents on an opencode server.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration"
+  },
+  "dependencies": {
+    "@agent-tools/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "@opencode-ai/sdk": "^1.19.6",
+    "ai": "^7.1.0",
+    "zod": "^4.1.8"
+  },
+  "devDependencies": {
+    "@agent-tools/test-cluster": "workspace:*",
+    "@opencode-ai/sdk": "^1.19.6",
+    "ai": "^7.1.0",
+    "zod": "^4.6.7"
+  }
+}
