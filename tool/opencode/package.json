@@ -31,13 +31,13 @@
     "@agent-tools/core": "workspace:*"
   },
   "peerDependencies": {
-    "@opencode-ai/sdk": "^1.19.6",
+    "@opencode/client": "^2.6.7",
     "ai": "^7.1.0",
     "zod": "^4.1.8"
   },
   "devDependencies": {
     "@agent-tools/test-cluster": "workspace:*",
-    "@opencode-ai/sdk": "^1.19.6",
+    "@opencode/client": "^2.6.7",
     "ai": "^7.1.0",
     "zod": "^4.6.7"
   }

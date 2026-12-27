@@ -1,52 +1,38 @@
 import { badRequest, pollUntil, ToolError } from '@agent-tools/core';
-import type { Session } from '@opencode-ai/sdk/v2/client';
+import type { SessionInfo } from '@opencode/client';
 import type { OpencodeApi } from '../client.js';
 import { defineTool, directory, file, sessionID, ToolMode, z } from '../define.js';
-import { MAX_PATCHES, presentDiffs, presentMessage, presentSession, shorten } from '../present.js';
-import { checkDirectory, createWorktree } from '../project.js';
+import { MAX_PATCHES, presentDiffs, presentMessage, presentSession } from '../present.js';
+import { checkDirectory, createWorktree, getLocation } from '../project.js';
 import {
   checkPrompt,
-  getMessages,
+  getActive,
+  getAll,
   getReport,
   getSession,
   getState,
-  getStatuses,
-  isBusy,
   sendPrompt,
   stopSession,
 } from '../session.js';
 
 export const list = defineTool({
   mode: ToolMode.ReadOnly,
-  description:
-    'List coding agent sessions, most recently used first. For one project, it also tells which are busy.',
+  description: 'List coding agent sessions, most recently used first, and which of them are busy.',
   input: z.object({
     directory: directory.optional().describe('Only sessions of this project. Defaults to all projects'),
     search: z.string().optional().describe('Only sessions with this text in their title'),
     limit: z.number().int().min(1).max(100).default(20),
   }),
   async run({ directory: path, search, limit }, { client }) {
-    const filter = { roots: true, search, limit };
-    if (!path) {
-      const sessions = await client.call((sdk, options) => sdk.experimental.session.list(filter, options));
-      return { sessions: sessions.map(presentSession) };
-    }
-    const directory = await checkDirectory(client, path);
-    const all = await client.call((sdk, options) =>
-      sdk.session.list({ ...filter, directory, scope: 'project' }, options),
-    );
-    const sessions = all.filter(({ time }) => !time.archived);
-    // Sessions in worktrees are listed too, but each directory has its own statuses.
-    const directories = [...new Set(sessions.map((session) => session.directory))];
-    const statuses = Object.assign(
-      {},
-      ...(await Promise.all(directories.map((d) => getStatuses(client, d)))),
-    );
+    // Worktrees and other clones belong to the same project.
+    const project = path && (await getLocation(client, await checkDirectory(client, path))).project.id;
+    const filter = { parentID: null, archived: false, search, limit, ...(project && { project }) };
+    const { data } = await client.call((sdk, options) => sdk.session.list(filter, options));
+    const active = await getActive(client);
     return {
-      sessions: sessions.map((session) => ({
-        ...presentSession(session),
-        busy: isBusy(statuses[session.id]),
-      })),
+      sessions: data
+        .toSorted((a, b) => b.time.updated - a.time.updated)
+        .map((session) => ({ ...presentSession(session), busy: active.has(session.id) })),
     };
   },
 });
@@ -56,15 +42,10 @@ const STATES =
 
 export const get = defineTool({
   mode: ToolMode.ReadOnly,
-  description: `Show how a session is doing, with its last reply and its to-do list. ${STATES}`,
+  description: `Show how a session is doing, with its last reply. ${STATES}`,
   input: z.object({ sessionID }),
   async run({ sessionID }, { client }) {
-    const report = await getReport(client, sessionID);
-    const todos = await client.call((sdk, options) => sdk.session.todo({ sessionID }, options));
-    return {
-      ...report,
-      ...(todos.length > 0 && { todos: todos.map(({ content, status }) => ({ content, status })) }),
-    };
+    return getReport(client, sessionID);
   },
 });
 
@@ -106,14 +87,17 @@ export const messages = defineTool({
     includeToolOutput: z.boolean().default(false),
   }),
   async run({ sessionID, limit, before, includeToolOutput }, { client }) {
-    const { data, headers } = await client.callWithHeaders((sdk, options) =>
-      sdk.session.messages({ sessionID, limit, before }, options),
-    );
-    const cursor = headers.get('x-next-cursor');
-    return {
-      messages: data.map((message) => presentMessage(message, includeToolOutput)),
-      ...(cursor && { before: cursor }),
-    };
+    let cursor = before;
+    while (true) {
+      const page = cursor ? { cursor } : { order: 'desc' as const };
+      const { data, cursor: next } = await client.call((sdk, options) =>
+        sdk.message.list({ sessionID, limit, ...page }, options),
+      );
+      const messages = data.flatMap((message) => presentMessage(message, includeToolOutput) ?? []).reverse();
+      cursor = (data.length === limit && next.next) || undefined;
+      // A page can have nothing but messages that are left out.
+      if (messages.length > 0 || !cursor) return { messages, ...(cursor && { before: cursor }) };
+    }
   },
 });
 
@@ -123,12 +107,25 @@ export const diff = defineTool({
     'Show which files changed while a session worked on each of its prompts. Only available for projects in Git.',
   input: z.object({ sessionID, file }),
   async run({ sessionID, file }, { client }) {
-    const budget = { left: MAX_PATCHES };
-    const messages = await getMessages(client, sessionID);
-    const prompts = messages.flatMap(({ info }) => {
-      const files = info.role === 'user' ? presentDiffs(info.summary?.diffs ?? [], file, budget) : [];
-      return files.length > 0 ? [{ messageID: info.id, files }] : [];
+    const [users, idles] = await Promise.all([
+      getAll(client, sessionID, 'user'),
+      getAll(client, sessionID, 'idle'),
+    ]);
+    // Prompts that arrived while it was working have no changes of their own.
+    const first = users.filter((user, index) => {
+      const previous = users[index - 1];
+      if (!previous) return true;
+      const between = (time: number) => time >= previous.time.created && time <= user.time.created;
+      return idles.some(({ time }) => between(time.created));
     });
+    const budget = { left: MAX_PATCHES };
+    const prompts = [];
+    for (const { id: messageID } of first) {
+      const request = { sessionID, from: messageID, context: 3 };
+      const diffs = await client.call((sdk, options) => sdk.session.diff(request, options));
+      const files = presentDiffs(diffs, file, budget);
+      if (files.length > 0) prompts.push({ messageID, files });
+    }
     return { prompts };
   },
 });
@@ -139,7 +136,8 @@ export const abort = defineTool({
     'Stop what a coding agent is doing, including its subagents. Changes it already made stay, and it can be given a new prompt.',
   input: z.object({ sessionID }),
   async run({ sessionID }, { client }) {
-    await stopSession(client, await getSession(client, sessionID));
+    await getSession(client, sessionID);
+    await stopSession(client, sessionID);
     return getReport(client, sessionID);
   },
 });
@@ -186,22 +184,22 @@ export const start = defineTool({
   async run({ directory: path, title, worktree: name, ...input }, { client }) {
     const directory = await checkDirectory(client, path);
     await checkPrompt(client, directory, input);
-    const worktree = name ? await createWorktree(client, directory, name) : undefined;
+    const worktree = name ? await createWorktree(client, directory, { name }) : undefined;
     const session = await client.call((sdk, options) =>
-      sdk.session.create({ directory: worktree?.directory ?? directory, title }, options),
+      sdk.session.create({ title, location: { directory: worktree?.directory ?? directory } }, options),
     );
     await send(client, session, input);
     return {
       sessionID: session.id,
-      directory: session.directory,
-      ...(worktree?.branch && { branch: worktree.branch }),
+      directory: session.location.directory,
+      ...(worktree && { branch: worktree.branch }),
       state: 'working',
     };
   },
 });
 
 /** Mentions the session in errors, because it exists even if the prompt failed. */
-async function send(client: OpencodeApi, session: Session, input: Parameters<typeof sendPrompt>[2]) {
+async function send(client: OpencodeApi, session: SessionInfo, input: Parameters<typeof sendPrompt>[2]) {
   try {
     await sendPrompt(client, session, input);
   } catch (error) {
@@ -220,7 +218,7 @@ export const prompt = defineTool({
   input: z.object({ sessionID, prompt: z.string(), agent, model, command }),
   async run({ sessionID, ...input }, { client }) {
     const session = await getSession(client, sessionID);
-    await checkPrompt(client, session.directory, input);
+    await checkPrompt(client, session.location.directory, input);
     const { queued } = await sendPrompt(client, session, input);
     return { sessionID, state: 'working', ...(queued && { queued }) };
   },
@@ -232,9 +230,10 @@ export const remove = defineTool({
     'Permanently delete a session with its conversation and subagent sessions, stopping it first if necessary. Changes it made to files stay.',
   input: z.object({ sessionID }),
   async run({ sessionID }, { client }) {
-    // Deleting a session does not stop it.
-    await stopSession(client, await getSession(client, sessionID));
-    await client.call((sdk, options) => sdk.session.delete({ sessionID }, options));
+    // Deleting a session does not stop its subagents.
+    await getSession(client, sessionID);
+    await stopSession(client, sessionID);
+    await client.call((sdk, options) => sdk.session.remove({ sessionID }, options));
     return { deleted: sessionID };
   },
 });
@@ -249,14 +248,13 @@ export const revert = defineTool({
     messageID: z.string().startsWith('msg_').describe('ID of the prompt, from opencode_session_diff'),
   }),
   async run({ sessionID, messageID }, { client }) {
-    const messages = await getMessages(client, sessionID);
-    if (!messages.some(({ info }) => info.id === messageID && info.role === 'user')) {
+    const prompts = await getAll(client, sessionID, 'user');
+    if (!prompts.some(({ id }) => id === messageID)) {
       throw badRequest(`The session has no prompt with the ID "${messageID}"`);
     }
-    const { revert } = await client.call((sdk, options) =>
-      sdk.session.revert({ sessionID, messageID }, options),
-    );
-    return { revertedTo: messageID, diff: shorten(revert?.diff ?? '', MAX_PATCHES) };
+    const request = { sessionID, messageID, files: true };
+    const { files = [] } = await client.call((sdk, options) => sdk.session.revert.stage(request, options));
+    return { revertedTo: messageID, files: presentDiffs(files, undefined) };
   },
 });
 
@@ -268,7 +266,7 @@ export const unrevert = defineTool({
   async run({ sessionID }, { client }) {
     const { revert } = await getSession(client, sessionID);
     if (!revert) throw badRequest('Nothing is reverted in this session');
-    await client.call((sdk, options) => sdk.session.unrevert({ sessionID }, options));
+    await client.call((sdk, options) => sdk.session.revert.clear({ sessionID }, options));
     return { restored: revert.messageID };
   },
 });

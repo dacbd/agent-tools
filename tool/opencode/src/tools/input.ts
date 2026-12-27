@@ -1,7 +1,11 @@
 import { badRequest, ToolError } from '@agent-tools/core';
+import type { FormField } from '@opencode/client';
 import type { OpencodeApi } from '../client.js';
 import { defineTool, sessionID, ToolMode, z } from '../define.js';
-import { getSession } from '../session.js';
+import { questionsOf } from '../session.js';
+
+// A subagent has a session of its own, and what it asks for has to be answered there.
+const askingSession = sessionID.describe('ID of the session that asked, as shown with the request');
 
 const permissionID = z
   .string()
@@ -13,34 +17,53 @@ export const answer = defineTool({
   mode: ToolMode.Create,
   description: 'Answer the questions a coding agent asked, after which it continues.',
   input: z.object({
-    sessionID,
-    questionID: z.string().startsWith('que_').describe('ID of the questions the session is waiting for'),
+    sessionID: askingSession,
+    questionID: z.string().startsWith('frm_').describe('ID of the questions the session is waiting for'),
     answers: z
       .array(z.array(z.string().min(1)).min(1))
       .min(1)
       .describe('For each question, the labels of the chosen options or an answer in your own words'),
   }),
   async run({ sessionID, questionID, answers }, { client }) {
-    const { directory } = await getSession(client, sessionID);
-    const requests = await client.call((sdk, options) => sdk.question.list({ directory }, options));
-    const request = requests.find(({ id }) => id === questionID);
-    if (!request) throw notWaiting(questionID);
-    if (request.questions.length !== answers.length) {
-      throw badRequest(`Expected ${request.questions.length} answers, one for each question`);
+    const forms = await client.call((sdk, options) => sdk.session.form.list({ sessionID }, options));
+    const form = forms.find(({ id }) => id === questionID);
+    if (!form) throw notWaiting(questionID);
+    const fields = questionsOf(form);
+    if (fields.length !== answers.length) {
+      throw badRequest(`Expected ${fields.length} answers, one for each question`);
     }
-    await client.call((sdk, options) =>
-      sdk.question.reply({ requestID: questionID, directory, answers }, options),
+    const answer = Object.fromEntries(
+      fields.map((field, index) => [field.key, toValue(field, answers[index] ?? [])]),
     );
+    const request = { sessionID, formID: questionID, answer };
+    await client.callOnce((sdk, options) => sdk.session.form.reply(request, options));
     return { answered: questionID };
   },
 });
+
+function toValue({ type }: FormField, answers: string[]): string | number | boolean | string[] {
+  const text = answers.join(', ');
+  switch (type) {
+    case 'multiselect':
+      return answers;
+    case 'number':
+    case 'integer':
+      if (!Number.isFinite(Number(text))) throw badRequest(`"${text}" is not a number`);
+      return Number(text);
+    case 'boolean':
+      if (!/^(true|false)$/.test(text)) throw badRequest('Answer with "true" or "false"');
+      return text === 'true';
+    default:
+      return text;
+  }
+}
 
 export const reject = defineTool({
   mode: ToolMode.Create,
   description:
     'Refuse what a coding agent asked permission for, and tell it what to do instead. It continues with that. Also refuses its other pending requests.',
   input: z.object({
-    sessionID,
+    sessionID: askingSession,
     permissionID,
     message: z.string().min(1).describe('Why not, or what to do instead'),
   }),
@@ -54,7 +77,7 @@ export const approve = defineTool({
   mode: ToolMode.Destructive,
   description:
     'Allow what a coding agent asked permission for, this one time. opencode asks for things its owner wanted to be checked, so look closely at the details of the request.',
-  input: z.object({ sessionID, permissionID }),
+  input: z.object({ sessionID: askingSession, permissionID }),
   async run({ sessionID, permissionID }, { client }) {
     // Not "always", which would also apply to everyone else's sessions in the project.
     await reply(client, sessionID, permissionID, 'once');
@@ -66,14 +89,12 @@ async function reply(
   client: OpencodeApi,
   sessionID: string,
   requestID: string,
-  reply: 'once' | 'reject',
+  decision: 'once' | 'reject',
   message?: string,
 ) {
-  const { directory } = await getSession(client, sessionID);
+  const request = { sessionID, requestID, decision, message };
   try {
-    await client.call((sdk, options) =>
-      sdk.permission.reply({ requestID, directory, reply, message }, options),
-    );
+    await client.callOnce((sdk, options) => sdk.permission.reply(request, options));
   } catch (error) {
     if (error instanceof ToolError && error.details.code === 404) throw notWaiting(requestID);
     throw error;

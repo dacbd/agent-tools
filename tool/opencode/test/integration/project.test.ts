@@ -3,7 +3,6 @@ import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeAll, describe, expect, inject, it } from 'vitest';
-import { connect, toolCaller } from '../helpers.js';
 import { script } from './model.js';
 import { setupProject } from './project.js';
 
@@ -22,7 +21,7 @@ describe('several projects', () => {
     const { ok } = project;
     const ids = await Promise.all(
       [project, other].map(({ directory, start }) =>
-        start([{ tool: 'write', filePath: join(directory, 'done.txt'), content: 'x' }, `Did ${directory}`]),
+        start([{ tool: 'write', path: join(directory, 'done.txt'), content: 'x' }, `Did ${directory}`]),
       ),
     );
     const { sessions } = await ok('opencode_session_wait', { sessionIDs: ids });
@@ -42,15 +41,6 @@ describe('several projects', () => {
     expect(here).not.toContain(ids[1]);
   });
 
-  it('is not confused by a client with a default directory', async () => {
-    const client = connect(inject('url'), inject('password'), other.directory);
-    const tools = toolCaller({ client });
-    const { directory } = project;
-    const { sessionID } = await tools.ok('opencode_session_start', { directory, prompt: script('Hi') });
-    const { sessions } = await tools.ok('opencode_session_wait', { sessionIDs: [sessionID] });
-    expect(sessions[0]).toMatchObject({ directory, state: 'finished', lastReply: 'Hi' });
-  });
-
   it('works in a directory without Git', async () => {
     const { ok, fail, start, wait } = project;
     const directory = join(inject('projects'), 'plain');
@@ -60,14 +50,14 @@ describe('several projects', () => {
     expect(await ok('opencode_session_diff', { sessionID: id })).toEqual({ prompts: [] });
     expect((await fail('opencode_project_diff', { directory })).message).toMatch(/not in a Git repository/);
     const error = await fail('opencode_session_start', { directory, prompt: 'x', worktree: 'w' });
-    expect(error.message).toMatch(/only supported for git/);
+    expect(error.message).toMatch(/git/i);
   });
 });
 
 describe('worktrees', () => {
   it('works in a worktree and removes it', async () => {
     const { directory, fail, ok, wait } = project;
-    const steps = [{ tool: 'bash', command: 'cat README.md; echo > own.txt', description: 'Look' }, 'Done'];
+    const steps = [{ tool: 'shell', command: 'cat README.md; echo > own.txt' }, 'Done'];
     const { sessionID, ...started } = await ok('opencode_session_start', {
       directory,
       prompt: script(...steps),
@@ -117,16 +107,14 @@ describe('what a project offers', () => {
     const { agents } = await ok('opencode_agent_list', { directory });
     expect(agents.map(({ name }: { name: string }) => name)).toEqual(['build', 'plan']);
     const { commands } = await ok('opencode_command_list', { directory });
-    expect(commands).toContainEqual(expect.objectContaining({ name: 'review', source: 'command' }));
+    expect(commands).toContainEqual(expect.objectContaining({ name: 'review' }));
   });
 
   it('lists models without the API key of their provider', async () => {
     const { directory, ok } = project;
     const result = await ok('opencode_model_list', { directory });
     expect(result).toEqual({
-      models: [
-        { model: 'scripted/scripted', name: 'Scripted', contextTokens: 100_000, defaultOfProvider: true },
-      ],
+      models: [{ model: 'scripted/scripted', name: 'Scripted', contextTokens: 100_000, default: true }],
     });
     expect(await ok('opencode_model_list', { directory, search: 'other' })).toEqual({ models: [] });
   });

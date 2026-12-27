@@ -1,5 +1,5 @@
 import { buildTools, ToolMode } from '@agent-tools/core';
-import type { OpencodeClient } from '@opencode-ai/sdk/v2/client';
+import type { OpenCodeClient } from '@opencode/client';
 import type { Tool } from 'ai';
 import { OpencodeApi } from './client.js';
 import { definitions, type OpencodeToolName } from './tools/index.js';
@@ -12,8 +12,8 @@ export {
 export type { OpencodeToolName } from './tools/index.js';
 
 export interface OpencodeToolsConfig {
-  /** An initialized client, from `createOpencodeClient` in `@opencode-ai/sdk/v2/client`. */
-  client: OpencodeClient;
+  /** An initialized client, from `OpenCode.make` in `@opencode/client`. */
+  client: OpenCodeClient;
   /** How much the agent may do. Defaults to `read_only`. */
   mode?: ToolMode;
   /** Offer more than the everyday tools. Defaults to `false`. */
@@ -29,10 +29,10 @@ export function setupOpencodeTools({
   mode = ToolMode.ReadOnly,
   advanced = false,
 }: OpencodeToolsConfig): OpencodeTools {
-  // The client in the main entry point of the SDK has the same name, but takes other parameters.
-  if (typeof client?.question?.list !== 'function') {
+  // The client of `@opencode-ai/sdk` is for servers before version 2.
+  if (typeof client?.session?.form?.list !== 'function') {
     throw new TypeError(
-      'client must be an OpencodeClient. Create one with createOpencodeClient from "@opencode-ai/sdk/v2/client"',
+      'client must be an OpenCodeClient. Create one with OpenCode.make from "@opencode/client"',
     );
   }
   return buildTools(definitions, new OpencodeApi(client), { mode, advanced });

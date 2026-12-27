@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkRepo, isSameRemote, originOf } from '../../src/remote.js';
+import { checkRepo, isSameRemote } from '../../src/remote.js';
 
 describe('checkRepo', () => {
   it.each(['dacbd/toolboxes', 'dacbd/.github', 'group/sub-group/my.project_1'])('accepts %s', (repo) => {
@@ -43,26 +43,5 @@ describe('isSameRemote', () => {
     '../toolboxes',
   ])('does not match %s', (other) => {
     expect(isSameRemote(url, other)).toBe(false);
-  });
-});
-
-describe('originOf', () => {
-  it('finds the URL among other sections', () => {
-    const config = [
-      '[remote "upstream"]',
-      '\turl = https://example.com/upstream',
-      '[remote "origin"]',
-      '\tfetch = +refs/heads/*:refs/remotes/origin/*',
-      '\turl = git@github.com:dacbd/toolboxes.git',
-      '[branch "main"]',
-      '\tremote = origin',
-    ].join('\n');
-    expect(originOf(config)).toBe('git@github.com:dacbd/toolboxes.git');
-  });
-
-  it('does not take the URL of another section', () => {
-    expect(originOf('[remote "origin"]\n\tfetch = x\n[remote "b"]\n\turl = y')).toBeUndefined();
-    expect(originOf('[core]\n\tbare = false')).toBeUndefined();
-    expect(originOf('')).toBeUndefined();
   });
 });

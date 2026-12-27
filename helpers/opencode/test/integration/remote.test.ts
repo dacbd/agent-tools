@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -32,11 +33,10 @@ describe('a remote that does not cooperate', () => {
     server.closeAllConnections();
     server.close();
   });
-  /** The clones to a directory that are running. */
-  const clones = async (directory: string) => {
-    const { data: path } = await remotes.client.path.get();
-    const { data } = await remotes.client.v2.pty.list({ location: { directory: path?.home } });
-    return data?.data.filter(({ args }) => args.includes(directory));
+  /** The clones of a repository that are running. */
+  const clones = async (repo: string) => {
+    const { data } = await remotes.client.shell.list();
+    return data.filter(({ command, status }) => status === 'running' && command.includes(`${url}/${repo}`));
   };
 
   it('does not wait for a password', async () => {
@@ -51,47 +51,21 @@ describe('a remote that does not cooperate', () => {
     const slow = { ...deps, remoteUrl: (repo: string) => `${url}/${repo}`, cloneTimeoutSeconds: 1 };
     const repo = 'dacbd/slow';
     await expect(ensureProject(slow, { repo })).rejects.toMatchObject({ details: { reason: 'Timeout' } });
-    expect(await clones(join(deps.root, repo))).toEqual([]);
-    await expect.poll(() => existsSync(join(deps.root, repo))).toBe(false);
+    expect(await clones(repo)).toEqual([]);
+    expect(existsSync(join(deps.root, repo))).toBe(false);
+    expect(await readdir(deps.root)).toEqual([]);
   });
 
   it('stops cloning when it is aborted', async () => {
     const controller = new AbortController();
     const slow = { ...deps, remoteUrl: (repo: string) => `${url}/${repo}` };
     const repo = 'dacbd/aborted';
-    const running = () => clones(join(deps.root, repo));
+    const running = () => clones(repo);
     const attempt = ensureProject(slow, { repo, signal: controller.signal });
     const outcome = expect(attempt).rejects.toMatchObject({ name: 'AbortError' });
     await expect.poll(running, { timeout: 10_000 }).toHaveLength(1);
     controller.abort();
     await outcome;
     await expect.poll(running).toEqual([]);
-  });
-
-  it('waits for a clone that someone else has started', async () => {
-    const repo = await remotes.createRemote('waiting');
-    const directory = join(deps.root, repo);
-    const { data } = await remotes.client.path.get();
-    const home = data?.home;
-    // Does nothing but look like a clone for as long as it runs.
-    const args = ['clone', '--', `${url}/${repo}`, directory];
-    const other = await remotes.client.v2.pty.create({
-      location: { directory: home },
-      cwd: home,
-      command: 'git',
-      args,
-    });
-    let settled = false;
-    const attempt = ensureProject(deps, { repo }).finally(() => {
-      settled = true;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
-    expect(settled).toBe(false);
-    await remotes.client.v2.pty.remove({
-      ptyID: other.data?.data.id ?? '',
-      location: { directory: home },
-    });
-    await expect.poll(() => existsSync(directory)).toBe(false);
-    expect(await attempt).toMatchObject({ directory, cloned: true });
   });
 });

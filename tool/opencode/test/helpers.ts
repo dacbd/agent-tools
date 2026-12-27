@@ -1,10 +1,10 @@
 import { toolCaller as callerFor } from '@agent-tools/core/testing';
-import { createOpencodeClient, type OpencodeClient } from '@opencode-ai/sdk/v2/client';
+import { OpenCode, type OpenCodeClient } from '@opencode/client';
 import { type OpencodeToolsConfig, setupOpencodeTools } from '../src/index.js';
 
-export function connect(baseUrl: string, password: string, directory?: string): OpencodeClient {
+export function connect(baseUrl: string, password: string): OpenCodeClient {
   const credentials = Buffer.from(`opencode:${password}`).toString('base64');
-  return createOpencodeClient({ baseUrl, directory, headers: { Authorization: `Basic ${credentials}` } });
+  return OpenCode.make({ baseUrl, headers: { Authorization: `Basic ${credentials}` } });
 }
 
 export function toolCaller(config: OpencodeToolsConfig) {

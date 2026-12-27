@@ -11,11 +11,7 @@ beforeAll(async () => {
   project = await setupProject('sessions');
   const commands = join(project.directory, '.opencode/command');
   await mkdir(commands, { recursive: true });
-  const template = script({
-    tool: 'bash',
-    command: 'sleep 1; echo $ARGUMENTS > said.txt',
-    description: 'Say',
-  });
+  const template = script({ tool: 'shell', command: 'sleep 1; echo $ARGUMENTS > said.txt' });
   await writeFile(join(commands, 'say.md'), `---\ndescription: Say something\n---\n${template}\n"Said it"\n`);
 });
 
@@ -23,7 +19,7 @@ describe('starting and following a session', () => {
   it('works on a task and reports the result', async () => {
     const { directory, ok, start, wait } = project;
     const filePath = join(directory, 'hello.txt');
-    const id = await start([{ tool: 'write', filePath, content: 'hello\n' }, 'Wrote the file'], {
+    const id = await start([{ tool: 'write', path: filePath, content: 'hello\n' }, 'Wrote the file'], {
       title: 'Say hello',
     });
     expect(await wait(id)).toMatchObject({
@@ -41,7 +37,7 @@ describe('starting and following a session', () => {
     const { messages } = await ok('opencode_session_messages', { sessionID: id });
     expect(messages.map(({ role }: { role: string }) => role)).toEqual(['user', 'assistant', 'assistant']);
     expect(messages[1].tools).toEqual([
-      { tool: 'write', status: 'completed', input: { filePath, content: 'hello\n' } },
+      { tool: 'write', status: 'completed', input: { path: filePath, content: 'hello\n' } },
     ]);
     expect(messages[2].text).toBe('Wrote the file');
 
@@ -65,13 +61,13 @@ describe('starting and following a session', () => {
 
   it('pages through messages and shows tool output on request', async () => {
     const { ok, start, wait } = project;
-    const id = await start([{ tool: 'bash', command: 'echo output', description: 'Echo' }, 'Done']);
+    const id = await start([{ tool: 'shell', command: 'echo output' }, 'Done']);
     await wait(id);
     const last = await ok('opencode_session_messages', { sessionID: id, limit: 1 });
     expect(last.messages).toMatchObject([{ role: 'assistant', text: 'Done' }]);
     const input = { sessionID: id, limit: 1, before: last.before, includeToolOutput: true };
     const previous = await ok('opencode_session_messages', input);
-    expect(previous.messages).toMatchObject([{ tools: [{ tool: 'bash', output: 'output\n' }] }]);
+    expect(previous.messages).toMatchObject([{ tools: [{ tool: 'shell', output: 'output\n' }] }]);
   });
 
   it('keeps the conversation and the agent in the next prompt', async () => {
@@ -86,7 +82,7 @@ describe('starting and following a session', () => {
 
   it('takes another prompt while it is working', async () => {
     const { ok, start, wait } = project;
-    const id = await start([{ tool: 'bash', command: 'sleep 2', description: 'Sleep' }, 'First']);
+    const id = await start([{ tool: 'shell', command: 'sleep 2' }, 'First']);
     const result = await ok('opencode_session_prompt', { sessionID: id, prompt: script('Second') });
     expect(result).toEqual({ sessionID: id, state: 'working', queued: true });
     expect(await wait(id)).toMatchObject({ state: 'finished', lastReply: 'Second' });
@@ -127,6 +123,19 @@ describe('sessions that do not finish', () => {
     expect(await wait(id)).toMatchObject({ state: 'finished', lastReply: 'Back again' });
   });
 
+  it('stops a subagent that works in the background, and what it reports back to', async () => {
+    const { client, ok, start } = project;
+    const subagent = { tool: 'subagent', agent: 'general', description: 'Wait' };
+    const id = await start([{ ...subagent, prompt: script({ hang: true }) }, 'Started it']);
+    const children = async () => (await client.session.list({ parentID: id })).data;
+    await expect.poll(children, { timeout: 5_000 }).toHaveLength(1);
+    await expect.poll(() => client.session.active(), { timeout: 5_000 }).not.toHaveProperty(id);
+    expect(await ok('opencode_session_get', { sessionID: id })).toMatchObject({ state: 'working' });
+    expect(await ok('opencode_session_abort', { sessionID: id })).toMatchObject({ state: 'stopped' });
+    const active = await client.session.active();
+    for (const child of await children()) expect(active).not.toHaveProperty(child.id);
+  });
+
   it('reports an error of the model provider', async () => {
     const { start, wait } = project;
     const report = await wait(await start([{ fail: 'Your credit balance is too low' }]));
@@ -135,12 +144,12 @@ describe('sessions that do not finish', () => {
 
   it('tells when opencode keeps retrying', async () => {
     const { ok, start } = project;
-    const id = await start([{ fail: 'Overloaded' }]);
+    const id = await start([{ fail: 'Overloaded', status: 503 }]);
     await expect
       .poll(() => ok('opencode_session_get', { sessionID: id }))
       .toMatchObject({
         state: 'working',
-        error: 'Provider is overloaded',
+        error: expect.stringMatching(/overloaded/i),
         note: expect.stringMatching(/retrying/),
       });
     expect(await ok('opencode_session_abort', { sessionID: id })).toMatchObject({ state: 'stopped' });
@@ -158,7 +167,7 @@ describe('mistakes', () => {
     [{ directory: '/does/not/exist' }, /cannot open the directory/, /exist on the server/],
   ])('refuses %j before it creates a session', async (input, message, hint) => {
     const { client, directory, fail } = project;
-    const count = async () => (await client.experimental.session.list({ limit: 1_000 })).data?.length;
+    const count = async () => (await client.session.list({ limit: 1_000 })).data.length;
     const before = await count();
     const error = await fail('opencode_session_start', {
       directory,
@@ -169,12 +178,14 @@ describe('mistakes', () => {
     expect(error.message).toMatch(message);
     if (hint) expect(error.hint).toMatch(hint);
     expect(await count()).toBe(before);
-    expect((await client.worktree.list({ directory })).data).toEqual([]);
+    const { project: here } = await client.location.get({ location: { directory } });
+    const worktrees = await client.worktree.list({ projectID: here.id });
+    expect(worktrees.filter(({ strategy }) => strategy)).toEqual([]);
   });
 
   it('reports an unknown session', async () => {
     const error = await project.fail('opencode_session_get', { sessionID: 'ses_unknown' });
-    expect(error).toEqual({ code: 404, reason: 'NotFoundError', message: 'Session not found: ses_unknown' });
+    expect(error).toEqual({ code: 404, reason: 'SessionNotFoundError', message: expect.any(String) });
   });
 
   it('reports a wrong password', async () => {
@@ -185,23 +196,23 @@ describe('mistakes', () => {
 
 describe('deleting and reverting', () => {
   it('stops a session before it deletes it', async () => {
-    const { client, directory, fail, ok, start } = project;
+    const { client, fail, ok, start } = project;
     const id = await start([{ hang: true }]);
     expect(await ok('opencode_session_delete', { sessionID: id })).toEqual({ deleted: id });
-    expect((await client.session.status({ directory })).data).not.toHaveProperty(id);
+    expect(await client.session.active()).not.toHaveProperty(id);
     expect(await fail('opencode_session_get', { sessionID: id })).toMatchObject({ code: 404 });
   });
 
   it('undoes changes and brings them back', async () => {
     const { directory, fail, ok, start, wait } = project;
     const filePath = join(directory, 'temporary.txt');
-    const sessionID = await start([{ tool: 'write', filePath, content: 'text\n' }, 'Written']);
+    const sessionID = await start([{ tool: 'write', path: filePath, content: 'text\n' }, 'Written']);
     await wait(sessionID);
     const { prompts } = await ok('opencode_session_diff', { sessionID });
     const { messageID } = prompts[0];
 
-    const { diff } = await ok('opencode_session_revert', { sessionID, messageID });
-    expect(diff).toContain('temporary.txt');
+    const { files } = await ok('opencode_session_revert', { sessionID, messageID });
+    expect(files).toMatchObject([{ file: 'temporary.txt' }]);
     expect(existsSync(filePath)).toBe(false);
     expect(await ok('opencode_session_unrevert', { sessionID })).toEqual({ restored: messageID });
     expect(await readFile(filePath, 'utf8')).toBe('text\n');

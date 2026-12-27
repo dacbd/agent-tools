@@ -6,20 +6,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { download, freePort, ProcessGroup, platform, until } from '@agent-tools/test-cluster';
+import { connect } from '../helpers.js';
 import { startModel } from './model.js';
 
 const run = promisify(execFile);
 
-const VERSION = '1.19.6';
+const VERSION = '2.6.7';
 const SHA512: Record<string, string> = {
   'darwin-amd64':
-    'ef400872c8e1f72c2c87e72e4664a433388a9bf768274bbd27fe41bd4fd9081a5160f5a52aea4635615136e6b7c5f8cca928c6b8099b408d878c5a4dfb538fca',
+    '728d091c0f9667e0beff40d8e24b75e51e7e21508e3d62c964efe794e79fe0dc68282eb0eeaecb8eaf58ca44e941f3768dcb0d4cb51ac63175becfa2dfe6400a',
   'darwin-arm64':
-    '1998c4b0e4e5aff7bc7d417e96c16d4c918d2321df51970df7e88deae5c06ec1fab753c900166b584fb92eedab697ee0fc45175c2081f4d27d2f403231c5a428',
+    '9a0014c695fb995a50472314684170dbf6d923a1a2552af9e9a082112849187441f806081bd6d9863ffebf85422130a505b5152b1bbc3d5d50e85dad58062d1f',
   'linux-amd64':
-    '494412d36deee3afb6fb03147a3d429bc5521691d477673a70ee26dabeecb9168282b7488d1d625ebede6e5df5c5bfe01f36984bae719e3d5fc51a87a73854d4',
+    'e297e99b4aa662eac53d625edf47affe1c3a053b9bd2681d2e4060aae913b10c703a1fc3205d1eac9b01d2649b4fa5523094bc8bf6721e530e41502f49f6ef44',
   'linux-arm64':
-    '5a79597ba060c4a31e6ae9e25ab7e228d4aadad933e051b001db0131e37958fc2cc54455bba426d9e42ebf54af98960612634ac7255f5f79b5c28aef70ff9cf5',
+    '028ac74bf02360c39edbc248fc458156934b7fb79048ca54f2c19ff2b2bc484362c6d88a1ad6313d119dc0fbcd515b727fee6db95822c2698e8997624b82b552',
 };
 
 export interface OpencodeServer {
@@ -50,45 +51,48 @@ export async function startServer(): Promise<OpencodeServer> {
     const port = await freePort();
     const password = randomBytes(16).toString('hex');
     const config = {
-      autoupdate: false,
-      share: 'disabled',
-      enabled_providers: ['scripted'],
       model: 'scripted/scripted',
-      provider: {
+      experimental: {
+        // Leaves out the free models that opencode offers to everyone.
+        policies: [
+          { action: 'provider.use', resource: '*', effect: 'deny' },
+          { action: 'provider.use', resource: 'scripted', effect: 'allow' },
+        ],
+      },
+      providers: {
         scripted: {
-          npm: '@ai-sdk/openai-compatible',
           name: 'Scripted',
-          options: { baseURL: model.url, apiKey: 'model-secret' },
+          package: '@opencode-ai/ai/providers/openai-compatible',
+          settings: { baseURL: model.url, apiKey: 'model-secret' },
           models: {
-            scripted: { name: 'Scripted', tool_call: true, limit: { context: 100_000, output: 8_000 } },
+            scripted: {
+              name: 'Scripted',
+              capabilities: { tools: true, input: ['text'], output: ['text'] },
+              limit: { context: 100_000, output: 8_000 },
+            },
           },
         },
       },
     };
+    const configFile = join(directory, 'opencode.json');
+    await writeFile(configFile, JSON.stringify(config));
     const env = {
       // Its own home, so that it finds no accounts or settings of whoever runs the tests.
       HOME: home,
       GIT_CONFIG_NOSYSTEM: '1',
       OPENCODE_SERVER_PASSWORD: password,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+      OPENCODE_CONFIG: configFile,
       OPENCODE_DISABLE_MODELS_FETCH: 'true',
       OPENCODE_DISABLE_AUTOUPDATE: 'true',
-      OPENCODE_DISABLE_LSP_DOWNLOAD: 'true',
-      OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true',
-      // It installs its plugin package in the background, which has to fail quickly.
-      npm_config_registry: 'http://127.0.0.1:9',
     };
     // Also its own working directory, because it opens that as a project.
-    processes.start(binary, ['serve', '--hostname=127.0.0.1', `--port=${port}`], env, home);
+    processes.start(binary, ['serve', '--hostname', '127.0.0.1', '--port', String(port)], env, home);
 
     const url = `http://127.0.0.1:${port}`;
-    const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
-    await until('opencode is ready', processes, async () => {
-      // A request that arrives while it is starting is never answered.
-      const signal = AbortSignal.timeout(1_000);
-      const response = await fetch(`${url}/global/health`, { headers: { authorization }, signal });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    });
+    const client = connect(url, password);
+    await until('opencode is ready', processes, () =>
+      client.server.info({ signal: AbortSignal.timeout(1_000) }),
+    );
     return { url, password, projects, stop };
   } catch (error) {
     await stop();
@@ -113,9 +117,9 @@ export async function createProject(projects: string, name: string): Promise<str
 }
 
 async function opencode(): Promise<string> {
-  const name = `opencode-${process.platform}-${process.arch}`;
+  const name = `cli-${process.platform}-${process.arch}`;
   const archive = await download(
-    `https://registry.npmjs.org/${name}/-/${name}-${VERSION}.tgz`,
+    `https://registry.npmjs.org/@opencode/${name}/-/${name}-${VERSION}.tgz`,
     SHA512[platform],
     `opencode/${VERSION}-${platform}.tgz`,
   );

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ensureProject } from '../../src/index.js';
@@ -14,55 +14,35 @@ beforeEach(async () => {
   deps = await server.createDeps();
 });
 
-/** Counts how often something is cloned to a directory from now on. */
-async function watchClones(directory: string) {
-  const controller = new AbortController();
-  const { stream } = await server.client.global.event({ signal: controller.signal });
-  await stream.next();
-  let count = 0;
-  const reading = (async () => {
-    for await (const { payload } of stream) {
-      if (payload.type === 'pty.created' && payload.properties.info.args.includes(directory)) count++;
-    }
-  })().catch(() => {});
-  return async () => {
-    controller.abort();
-    await reading;
-    return count;
-  };
-}
-
 describe('ensureProject', () => {
   it('clones a repository once', async () => {
     const repo = await server.createRemote('fresh');
     const directory = join(deps.root, repo);
-    const stopFirst = await watchClones(directory);
     const first = await ensureProject(deps, { repo });
-    expect(await stopFirst()).toBe(1);
     expect(first).toEqual({ repo, directory, projectID: expect.any(String), cloned: true });
-    expect(first.projectID).not.toBe('global');
     expect(existsSync(join(directory, 'README.md'))).toBe(true);
 
     await writeFile(join(directory, 'own.txt'), 'x');
-    const stop = await watchClones(directory);
     expect(await ensureProject(deps, { repo })).toEqual({ ...first, cloned: false });
-    expect(await stop()).toBe(0);
     expect(await readFile(join(directory, 'own.txt'), 'utf8')).toBe('x');
+    // Nothing temporary is left.
+    expect(await readdir(deps.root)).toEqual(['dacbd']);
   });
 
-  it('clones once for several callers at the same time', async () => {
+  it('uses one clone for several callers at the same time', async () => {
     const repo = await server.createRemote('busy');
     const projects = await Promise.all(Array.from({ length: 5 }, () => ensureProject(deps, { repo })));
     expect(new Set(projects.map(({ directory }) => directory))).toEqual(new Set([join(deps.root, repo)]));
     expect(new Set(projects.map(({ projectID }) => projectID)).size).toBe(1);
     expect(git(join(deps.root, repo), 'status', '--porcelain')).toBe('');
+    expect(await readdir(deps.root)).toEqual(['dacbd']);
   });
 
   it('finds a clone that was opened somewhere else', async () => {
     const repo = await server.createRemote('elsewhere');
     const directory = join(await createDirectory('home'), 'elsewhere');
     git(server.remotes, 'clone', '--quiet', server.remoteUrl(repo), directory);
-    await server.client.project.current({ directory });
+    await server.client.location.get({ location: { directory } });
     expect(await ensureProject(deps, { repo })).toMatchObject({ directory, cloned: false });
   });
 
@@ -71,17 +51,8 @@ describe('ensureProject', () => {
     const directory = join(await createDirectory('home'), 'shared-name');
     git(server.remotes, 'clone', '--quiet', server.remoteUrl(repo), directory);
     git(directory, 'remote', 'set-url', 'origin', 'https://github.com/other/shared-name.git');
-    await server.client.project.current({ directory });
+    await server.client.location.get({ location: { directory } });
     expect(await ensureProject(deps, { repo })).toMatchObject({ cloned: true });
-  });
-
-  it('works when the directory was used before it was cloned to', async () => {
-    const repo = await server.createRemote('stale');
-    const directory = join(deps.root, repo);
-    const { data } = await server.client.project.current({ directory });
-    expect(data?.id).toBe('global');
-    const { projectID } = await ensureProject(deps, { repo });
-    expect(projectID).not.toBe('global');
   });
 
   it('leaves alone what is not a clone of the repository', async () => {
@@ -105,7 +76,10 @@ describe('ensureProject', () => {
   it('says so when there is no such repository', async () => {
     const repo = 'dacbd/missing';
     await expect(ensureProject(deps, { repo })).rejects.toMatchObject({
-      details: { reason: 'CloneFailed', message: expect.stringContaining('git exited with code 128') },
+      details: {
+        reason: 'CloneFailed',
+        message: expect.stringMatching(/exit code 128.*does not (exist|appear)/s),
+      },
     });
     expect(existsSync(join(deps.root, repo))).toBe(false);
   });

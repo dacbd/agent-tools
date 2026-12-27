@@ -1,141 +1,223 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { badRequest, ToolError } from '@agent-tools/core';
-import type { PermissionRequest, QuestionRequest, Session, SessionStatus } from '@opencode-ai/sdk/v2/client';
+import type { FormInfo, PermissionRequest, SessionInfo, SessionMessageInfo } from '@opencode/client';
 import type { OpencodeApi } from './client.js';
-import { date, type MessageWithParts, presentError, presentSession, shortenAll, textOf } from './present.js';
+import { date, presentError, presentModel, presentSession, replyOf, shorten, shortenAll } from './present.js';
+import { waitUntilLoaded } from './project.js';
 
 const START_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 10_000;
+/** How long opencode may take between two steps that belong together. */
+const SETTLE_MS = 500;
 
 export interface SessionState {
   state: 'new' | 'working' | 'needs_input' | 'finished' | 'failed' | 'stopped';
   /** Set in `needs_input`. */
   permissions?: ReturnType<typeof presentPermission>[];
-  questions?: ReturnType<typeof presentQuestion>[];
-  /** Why the session is `failed` or `stopped`, or what it is retrying. */
+  questions?: ReturnType<typeof presentQuestions>[];
+  /** Why the session is `failed`, or what it is retrying. */
   error?: string;
   note?: string;
 }
 
-type Statuses = Record<string, SessionStatus>;
+export const getSession = (client: OpencodeApi, sessionID: string): Promise<SessionInfo> =>
+  client.call((sdk, options) => sdk.session.get({ sessionID }, options));
 
-export function getSession(client: OpencodeApi, sessionID: string): Promise<Session> {
-  return client.call((sdk, options) => sdk.session.get({ sessionID }, options));
+/** The IDs of all sessions on the server whose agent is working. */
+export async function getActive(client: OpencodeApi): Promise<Set<string>> {
+  return new Set(Object.keys(await client.call((sdk, options) => sdk.session.active(options))));
 }
 
-export function getStatuses(client: OpencodeApi, directory: string): Promise<Statuses> {
-  return client.call((sdk, options) => sdk.session.status({ directory }, options));
-}
-
-export const isBusy = (status: SessionStatus | undefined) => status !== undefined && status.type !== 'idle';
-
-/** The newest messages of a session, oldest first. */
-export function getMessages(
+/** The newest messages of a session, newest first. */
+export async function getNewest<TYPE extends SessionMessageInfo['type']>(
   client: OpencodeApi,
   sessionID: string,
-  limit?: number,
-): Promise<MessageWithParts[]> {
-  return client.call((sdk, options) => sdk.session.messages({ sessionID, limit }, options));
+  limit: number,
+  type?: TYPE,
+): Promise<Extract<SessionMessageInfo, { type: TYPE }>[]> {
+  const request = { sessionID, limit, type, order: 'desc' } as const;
+  const { data } = await client.call((sdk, options) => sdk.message.list(request, options));
+  return data as Extract<SessionMessageInfo, { type: TYPE }>[];
 }
 
-/** Works out how a session is doing, which opencode itself only knows while it is busy. */
-export async function getState(client: OpencodeApi, session: Session): Promise<SessionState> {
-  const found = await look(client, session);
-  if (found) return found;
-  // A prompt is saved just before the session becomes busy, so look again before calling it unanswered.
-  await sleep(500, undefined, { signal: client.signal });
-  return (
-    (await look(client, session)) ?? {
-      state: 'stopped',
-      note: 'The last prompt was not answered. The server may have been restarted.',
-    }
-  );
-}
-
-async function look(client: OpencodeApi, session: Session): Promise<SessionState | undefined> {
-  // In this order, or a session that finishes in between looks as if it was interrupted.
-  const statuses = await getStatuses(client, session.directory);
-  const status = statuses[session.id];
-  if (status && isBusy(status)) {
-    const input = await getNeededInput(client, session, statuses);
-    if (input) return { state: 'needs_input', ...input };
-    if (status.type !== 'retry') return { state: 'working' };
-    const { attempt, next, message } = status;
-    const note = `Attempt ${attempt} failed. opencode keeps retrying, next at ${date(next)}.`;
-    return { state: 'working', error: message, note };
+/** All messages of one type, oldest first. */
+export async function getAll<TYPE extends SessionMessageInfo['type']>(
+  client: OpencodeApi,
+  sessionID: string,
+  type: TYPE,
+): Promise<Extract<SessionMessageInfo, { type: TYPE }>[]> {
+  const messages: SessionMessageInfo[] = [];
+  let cursor: string | undefined;
+  while (true) {
+    const page = cursor ? { cursor } : { order: 'asc' as const };
+    const { data, cursor: next } = await client.call((sdk, options) =>
+      sdk.message.list({ sessionID, type, limit: 100, ...page }, options),
+    );
+    messages.push(...data);
+    if (data.length < 100 || !next.next) return messages as Extract<SessionMessageInfo, { type: TYPE }>[];
+    cursor = next.next;
   }
-
-  const info = (await getMessages(client, session.id, 1)).at(-1)?.info;
-  if (!info) return { state: 'new' };
-  if (info.role === 'user') return undefined;
-  if (info.error?.name === 'MessageAbortedError') return { state: 'stopped', note: 'It was aborted.' };
-  if (info.error) return { state: 'failed', error: presentError(info.error) };
-  if (!info.finish || info.finish === 'tool-calls' || info.finish === 'unknown') {
-    return { state: 'stopped', note: 'It was interrupted before it was done.' };
-  }
-  if (info.finish === 'stop') return { state: 'finished' };
-  return { state: 'finished', note: `The model ended its reply because of: ${info.finish}` };
 }
 
-/** Finds what a session, or a subagent it started, is waiting for. */
-async function getNeededInput(client: OpencodeApi, session: Session, statuses: Statuses) {
-  const { directory } = session;
-  const [permissions, questions] = await Promise.all([
-    client.call((sdk, options) => sdk.permission.list({ directory }, options)),
-    client.call((sdk, options) => sdk.question.list({ directory }, options)),
-  ]);
-
+/** Tells which sessions are the given one, or were started by it as subagents. */
+function familyOf(client: OpencodeApi, root: string) {
   const parents = new Map<string, Promise<string | undefined>>();
-  const belongs = async (id: string | undefined): Promise<boolean> => {
-    if (id === undefined || id === session.id) return id !== undefined;
+  const includes = async (id: string | undefined): Promise<boolean> => {
+    if (id === undefined || id === root) return id !== undefined;
     let parent = parents.get(id);
     if (!parent) {
-      parent = getSession(client, id).then(({ parentID }) => parentID);
+      parent = getSession(client, id).then(
+        ({ parentID }) => parentID,
+        // It was deleted in the meantime.
+        (error) => {
+          if (error instanceof ToolError && error.details.code === 404) return undefined;
+          throw error;
+        },
+      );
       parents.set(id, parent);
     }
-    return belongs(await parent);
+    return includes(await parent);
   };
-  const relevant = async <T extends { sessionID: string }>(requests: T[]) => {
-    // Requests of a subagent are still listed for a while after it was aborted.
-    const live = requests.filter(({ sessionID }) => isBusy(statuses[sessionID]));
-    const matches = await Promise.all(live.map(({ sessionID }) => belongs(sessionID)));
-    return live.filter((_, index) => matches[index]);
-  };
-
-  const ownPermissions = await relevant(permissions);
-  const ownQuestions = await relevant(questions);
-  if (ownPermissions.length === 0 && ownQuestions.length === 0) return undefined;
   return {
-    ...(ownPermissions.length > 0 && { permissions: ownPermissions.map(presentPermission) }),
-    ...(ownQuestions.length > 0 && { questions: ownQuestions.map(presentQuestion) }),
+    /** Those of its members that are working. Subagents run in the background, also when it is idle itself. */
+    async active(): Promise<string[]> {
+      const ids = [...(await getActive(client))];
+      const matches = await Promise.all(ids.map(includes));
+      return ids.filter((_, index) => matches[index]);
+    },
   };
 }
 
-function presentPermission({ id, permission, patterns, metadata }: PermissionRequest) {
-  return { permissionID: id, permission, patterns, details: shortenAll(metadata, 2_000) };
+/** Works out how a session is doing, together with its subagents. */
+export async function getState(client: OpencodeApi, session: SessionInfo): Promise<SessionState> {
+  const found = await look(client, session, false);
+  if (found?.state === 'finished') {
+    const filter = { parentID: session.id, limit: 1 };
+    const children = await client.call((sdk, options) => sdk.session.list(filter, options));
+    if (children.data.length === 0) return found;
+  } else if (found) {
+    return found;
+  }
+  // A prompt that has only just arrived, or a subagent that is about to report back, will start it again.
+  await client.pause(SETTLE_MS);
+  return (await look(client, session, true)) ?? { state: 'new' };
 }
 
-function presentQuestion({ id, questions }: QuestionRequest) {
-  return { questionID: id, questions };
+/** Returns undefined if the session seems about to start, unless this is the `last` look. */
+async function look(
+  client: OpencodeApi,
+  session: SessionInfo,
+  last: boolean,
+): Promise<SessionState | undefined> {
+  const { id: sessionID } = session;
+  // Before the messages, or a session that finishes in between looks as if it was interrupted.
+  const active = await familyOf(client, sessionID).active();
+  if (active.length > 0) return describeWork(client, session, active);
+
+  const waiting = await client.call((sdk, options) => sdk.session.inbox.list({ sessionID }, options));
+  if (waiting.length > 0 && !last) return undefined;
+  const messages = await getNewest(client, sessionID, 10);
+  const message = messages.find(({ type }) => !type.endsWith('-switched'));
+  if (!message) return { state: waiting.length > 0 ? 'stopped' : 'new' };
+  if (message.type !== 'idle') {
+    // opencode ends every turn with an idle message.
+    if (!last) return undefined;
+    const note = 'It was interrupted before it was done. The server may have been restarted.';
+    return { state: 'stopped', note };
+  }
+  if (message.outcome === 'interrupted') return { state: 'stopped', note: 'It was aborted.' };
+  if (message.outcome === 'failed') {
+    return { state: 'failed', error: message.error ? presentError(message.error) : 'No reason was given' };
+  }
+  const reply = messages.find((each) => each.type === 'assistant');
+  if (!reply?.finish || reply.finish === 'stop') return { state: 'finished' };
+  return { state: 'finished', note: `The model ended its reply because of: ${reply.finish}` };
+}
+
+async function describeWork(
+  client: OpencodeApi,
+  { id, location }: SessionInfo,
+  active: string[],
+): Promise<SessionState> {
+  const [permissions, forms] = await Promise.all([
+    client.call((sdk, options) => sdk.permission.request.list({ location }, options)),
+    client.call((sdk, options) => sdk.form.list({ location }, options)),
+  ]);
+  const own = <T extends { sessionID: string }>({ data }: { data: T[] }) =>
+    data.filter(({ sessionID }) => active.includes(sessionID));
+  const [ownPermissions, ownForms] = [own(permissions), own(forms)];
+  if (ownPermissions.length > 0 || ownForms.length > 0) {
+    return {
+      state: 'needs_input',
+      ...(ownPermissions.length > 0 && { permissions: ownPermissions.map(presentPermission) }),
+      ...(ownForms.length > 0 && { questions: ownForms.map(presentQuestions) }),
+    };
+  }
+  const [message] = await getNewest(client, id, 1);
+  if (message?.type !== 'assistant' || !message.retry || message.time.completed) return { state: 'working' };
+  const { attempt, at, error } = message.retry;
+  const note = `Attempt ${attempt} failed. opencode keeps retrying, next at ${date(at)}.`;
+  return { state: 'working', error: presentError(error), note };
+}
+
+function presentPermission({ id, sessionID, action, resources, message, metadata }: PermissionRequest) {
+  return {
+    permissionID: id,
+    // Of the subagent, if it was one that asked.
+    sessionID,
+    permission: action,
+    patterns: resources.map((resource) => shorten(resource, 2_000)),
+    ...(message && { message: shorten(message, 2_000) }),
+    ...(metadata && { details: shortenAll(metadata, 2_000) }),
+  };
+}
+
+/** The fields of a form that take an answer. */
+export const questionsOf = ({ fields }: FormInfo) =>
+  fields.flatMap((field) => (field.type === 'external' || field.hidden ? [] : [field]));
+
+function presentQuestions(form: FormInfo) {
+  const links = form.fields.flatMap((field) => (field.type === 'external' ? [field.url] : []));
+  return {
+    questionID: form.id,
+    sessionID: form.sessionID,
+    questions: questionsOf(form).map((field) => ({
+      question: field.description ?? field.title ?? field.key,
+      ...(field.description && field.title && { header: field.title }),
+      ...(field.type !== 'string' && field.type !== 'multiselect' && { type: field.type }),
+      ...('options' in field &&
+        field.options && {
+          options: field.options.map(({ value, description }) => ({
+            label: value,
+            ...(description && { description }),
+          })),
+        }),
+      ...(field.type === 'multiselect' && { multiple: true }),
+    })),
+    ...(links.length > 0 && { links }),
+  };
 }
 
 /** Everything worth knowing about a session at a glance. */
 export async function getReport(client: OpencodeApi, sessionID: string) {
+  const state = await getState(client, await getSession(client, sessionID));
+  // Again, because its title, agent and cost may have changed.
   const session = await getSession(client, sessionID);
-  const state = await getState(client, session);
-  const messages = await getMessages(client, sessionID, 10);
-  const lastPrompt = messages.findLastIndex(({ info }) => info.role === 'user');
+  const messages = await getNewest(client, sessionID, 50);
+  const lastPrompt = messages.findIndex(({ type }) => type === 'user');
+  const replies = messages.flatMap((message) => (message.type === 'assistant' ? [message] : []));
   const reply = messages
-    .slice(lastPrompt + 1)
-    .map(textOf)
-    .findLast((text) => text !== '');
+    .slice(0, lastPrompt === -1 ? undefined : lastPrompt)
+    .map((message) => (message.type === 'assistant' ? replyOf(message) : ''))
+    .find((text) => text !== '');
   const { cost, tokens } = session;
   return {
+    // What a session uses by default is only known from its messages.
+    ...(replies[0] && { agent: replies[0].agent, model: presentModel(replies[0].model) }),
     ...presentSession(session),
     ...state,
     ...(reply && { lastReply: reply }),
-    ...(cost !== undefined && { cost }),
-    ...(tokens && { tokens: { input: tokens.input, output: tokens.output } }),
+    cost,
+    tokens: { input: tokens.input, output: tokens.output },
   };
 }
 
@@ -147,33 +229,40 @@ export interface PromptInput {
   model?: string | undefined;
 }
 
-/**
- * Checks that opencode knows what a prompt refers to. It accepts prompts it
- * cannot run just the same, and only mentions the reason in its log.
- */
+/** Checks that opencode knows what a prompt refers to, before anything is created for it. */
 export async function checkPrompt(client: OpencodeApi, directory: string, input: PromptInput): Promise<void> {
-  const { agent, model, command, prompt } = input;
-  if (!prompt.trim() && !command) throw badRequest('prompt must not be empty');
+  if (!input.prompt.trim() && !input.command) throw badRequest('prompt must not be empty');
+  await checkNames(client, directory, input);
+}
+
+/** Checks that a project has an agent, a model and a command. */
+export async function checkNames(
+  client: OpencodeApi,
+  directory: string,
+  { agent, model, command }: Omit<PromptInput, 'prompt'>,
+): Promise<void> {
+  if (!agent && !model && !command) return;
+  const location = { directory };
+  await waitUntilLoaded(client, directory);
   if (agent) {
-    const agents = await client.call((sdk, options) => sdk.app.agents({ directory }, options));
-    const usable = agents.filter(({ hidden, mode }) => !hidden && mode !== 'subagent');
+    const { data } = await client.call((sdk, options) => sdk.agent.list({ location }, options));
+    const usable = data.filter(({ hidden, mode }) => !hidden && mode !== 'subagent');
     checkKnown(
       'agent',
       agent,
-      usable.map(({ name }) => name),
+      usable.map(({ id }) => id),
     );
   }
   if (model) {
-    const { providers } = await client.call((sdk, options) => sdk.config.providers({ directory }, options));
-    const models = providers.flatMap(({ id, models }) => Object.keys(models).map((name) => `${id}/${name}`));
-    checkKnown('model', model, models);
+    const { data } = await client.call((sdk, options) => sdk.model.list({ location }, options));
+    checkKnown('model', model, data.map(presentModel));
   }
   if (command) {
-    const commands = await client.call((sdk, options) => sdk.command.list({ directory }, options));
+    const { data } = await client.call((sdk, options) => sdk.command.list({ location }, options));
     checkKnown(
       'command',
       command,
-      commands.map(({ name }) => name),
+      data.map(({ name }) => name),
     );
   }
 }
@@ -187,51 +276,37 @@ function checkKnown(what: string, name: string, known: string[]): void {
   );
 }
 
+export function parseModel(model: string) {
+  const [providerID, ...rest] = model.split('/');
+  const id = rest.join('/');
+  if (!providerID || !id) throw badRequest(`Invalid model "${model}"`, 'Pass it as "provider/model"');
+  return { providerID, id };
+}
+
 /** Sends a prompt that was checked, and returns once the coding agent has started on it. */
-export async function sendPrompt(client: OpencodeApi, session: Session, input: PromptInput) {
-  const { id: sessionID, directory } = session;
-  const isWorking = async () => isBusy((await getStatuses(client, directory))[sessionID]);
-  const queued = await isWorking();
-  const previous = await newestPrompt(client, sessionID);
-
-  // Without an agent, opencode would switch to the default one, which may be allowed to do more.
-  const agent = input.agent ?? session.agent;
-  const { variant, ...model } = chooseModel(session, input) ?? {};
-  const target = { sessionID, agent, variant };
-  const disconnect = new AbortController();
-  let failure: { error: unknown } | undefined;
-  if (input.command) {
-    const { command, prompt } = input;
-    const signal = client.signal ? AbortSignal.any([client.signal, disconnect.signal]) : disconnect.signal;
-    const request = {
-      ...target,
-      command,
-      arguments: prompt,
-      ...('modelID' in model && { model: `${model.providerID}/${model.modelID}` }),
-    };
-    // This is only answered when the coding agent is done, but it carries on if nobody waits for that.
-    client
-      .call((sdk, options) => sdk.session.command(request, options), signal)
-      .catch((error: unknown) => {
-        failure = { error };
-      });
-  } else {
-    const parts = [{ type: 'text' as const, text: input.prompt }];
-    await client.call((sdk, options) =>
-      sdk.session.promptAsync({ ...target, parts, ...('modelID' in model && { model }) }, options),
-    );
+export async function sendPrompt(client: OpencodeApi, session: SessionInfo, input: PromptInput) {
+  const { id: sessionID } = session;
+  const { command, prompt, agent, model } = input;
+  if (agent && agent !== session.agent) {
+    await client.call((sdk, options) => sdk.session.switchAgent({ sessionID, agent }, options));
   }
+  if (model) {
+    const request = { sessionID, model: parseModel(model) };
+    await client.call((sdk, options) => sdk.session.switchModel(request, options));
+  }
+  const isWorking = async () => (await getActive(client)).has(sessionID);
+  const newestPrompt = async () => (await getNewest(client, sessionID, 1, 'user'))[0]?.id;
+  const [queued, previous] = [await isWorking(), await newestPrompt()];
+  await client.callOnce(async (sdk, options) => {
+    if (command) await sdk.session.command({ sessionID, name: command, text: prompt }, options);
+    else await sdk.session.prompt({ sessionID, text: prompt }, options);
+  });
+  if (queued) return { queued };
 
-  try {
-    const deadline = Date.now() + START_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      if (failure) throw failure.error;
-      const newest = await newestPrompt(client, sessionID);
-      if (newest && newest.id !== previous?.id && (newest.answered || (await isWorking()))) return { queued };
-      await sleep(200, undefined, { signal: client.signal });
-    }
-  } finally {
-    disconnect.abort();
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if ((await isWorking()) || (await newestPrompt()) !== previous) return { queued };
+    await client.pause(100);
   }
   throw new ToolError({
     reason: 'NotStarted',
@@ -239,34 +314,29 @@ export async function sendPrompt(client: OpencodeApi, session: Session, input: P
   });
 }
 
-function chooseModel(session: Session, input: PromptInput) {
-  if (input.model) {
-    const [providerID = '', ...modelID] = input.model.split('/');
-    return { providerID, modelID: modelID.join('/') };
-  }
-  // Another agent may come with its own model.
-  if (!session.model || (input.agent && input.agent !== session.agent)) return undefined;
-  const { providerID, id, variant } = session.model;
-  return { providerID, modelID: id, ...(variant && variant !== 'default' && { variant }) };
-}
-
-async function newestPrompt(client: OpencodeApi, sessionID: string) {
-  const messages = await getMessages(client, sessionID, 5);
-  const index = messages.findLastIndex(({ info }) => info.role === 'user');
-  const message = messages[index];
-  return message && { id: message.info.id, answered: index < messages.length - 1 };
-}
-
-/** Aborts what a session is doing, if anything, and waits until it has stopped. */
-export async function stopSession(client: OpencodeApi, { id: sessionID, directory }: Session): Promise<void> {
-  const isWorking = async () => isBusy((await getStatuses(client, directory))[sessionID]);
-  if (!(await isWorking())) return;
-  await client.call((sdk, options) => sdk.session.abort({ sessionID }, options));
+/** Stops what a session and its subagents are doing, if anything. */
+export async function stopSession(client: OpencodeApi, sessionID: string): Promise<void> {
+  const family = familyOf(client, sessionID);
   const deadline = Date.now() + STOP_TIMEOUT_MS;
-  while (await isWorking()) {
-    if (Date.now() > deadline) {
-      throw new ToolError({ reason: 'Timeout', message: 'The session did not stop in time' });
+  let quietSince: number | undefined;
+  let interrupted = false;
+  while (true) {
+    const active = await family.active();
+    if (active.length > 0) {
+      if (Date.now() > deadline) {
+        throw new ToolError({ reason: 'Timeout', message: 'The session did not stop in time' });
+      }
+      const stop = (id: string) =>
+        client.call((sdk, options) => sdk.session.interrupt({ sessionID: id }, options));
+      await Promise.all(active.map(stop));
+      interrupted = true;
+      quietSince = undefined;
+    } else {
+      // A subagent that was stopped reports that to its parent, which starts working again because
+      // of it. So look often, to stop that before it has any effect, and until nothing follows.
+      quietSince ??= Date.now();
+      if (!interrupted || Date.now() - quietSince >= SETTLE_MS) return;
     }
-    await sleep(200, undefined, { signal: client.signal });
+    await client.pause(50);
   }
 }

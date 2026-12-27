@@ -1,8 +1,14 @@
 import { badRequest, ToolError } from '@agent-tools/core';
+import { git } from '../command.js';
 import { defineTool, directory, file, ToolMode, z } from '../define.js';
-import { date, presentDiffs } from '../present.js';
-import { checkDirectory } from '../project.js';
-import { getStatuses, isBusy } from '../session.js';
+import { date, presentDiffs, presentModel } from '../present.js';
+import {
+  checkDirectory,
+  removeWorktree as deleteWorktree,
+  getLocation,
+  waitUntilLoaded,
+} from '../project.js';
+import { getActive, getSession } from '../session.js';
 
 export const list = defineTool({
   mode: ToolMode.ReadOnly,
@@ -11,18 +17,23 @@ export const list = defineTool({
   input: z.object({}),
   async run(_, { client }) {
     const projects = await client.call((sdk, options) => sdk.project.list({}, options));
+    const recent = projects.toSorted((a, b) => b.time.updated - a.time.updated);
     return {
-      projects: projects
-        // Stands for all directories that are not in a Git repository.
-        .filter(({ id }) => id !== 'global')
-        .sort((a, b) => b.time.updated - a.time.updated)
-        .map(({ worktree, name, sandboxes, time }) => ({
-          directory: worktree,
-          ...(name && { name }),
+      projects: await Promise.all(
+        recent.map(async ({ id, canonical, name, vcs, time }) => {
           // Worktrees and other clones of the same repository.
-          ...(sandboxes.length > 0 && { otherDirectories: sandboxes }),
-          lastOpenedAt: date(time.updated),
-        })),
+          const all = vcs
+            ? await client.call((sdk, options) => sdk.worktree.list({ projectID: id }, options))
+            : [];
+          const others = all.map(({ directory }) => directory).filter((directory) => directory !== canonical);
+          return {
+            directory: canonical,
+            ...(name && { name }),
+            ...(others.length > 0 && { otherDirectories: others }),
+            lastOpenedAt: date(time.updated),
+          };
+        }),
+      ),
     };
   },
 });
@@ -42,13 +53,15 @@ export const diff = defineTool({
   }),
   async run({ directory: path, comparedTo, file }, { client }) {
     const directory = await checkDirectory(client, path);
-    const { branch, default_branch: defaultBranch } = await client.call((sdk, options) =>
-      sdk.vcs.get({ directory }, options),
-    );
+    const location = { directory };
+    await waitUntilLoaded(client, directory);
+    const { data: vcs } = await client.call((sdk, options) => sdk.vcs.get({ location }, options));
+    const { current: branch, default: defaultBranch } = vcs.branch;
     if (!branch) throw badRequest(`"${directory}" is not in a Git repository with a branch checked out`);
-    const mode = comparedTo === 'last_commit' ? 'git' : 'branch';
-    const diffs = await client.call((sdk, options) => sdk.vcs.diff({ directory, mode }, options));
-    return { branch, defaultBranch, files: presentDiffs(diffs, file) };
+    const mode = comparedTo === 'last_commit' ? 'working' : 'branch';
+    const request = { location, mode, context: 3, untracked: 'files' } as const;
+    const { data } = await client.call((sdk, options) => sdk.vcs.diff(request, options));
+    return { branch, defaultBranch, files: presentDiffs(data, file) };
   },
 });
 
@@ -60,14 +73,16 @@ export const agents = defineTool({
   input: z.object({ directory }),
   async run({ directory: path }, { client }) {
     const directory = await checkDirectory(client, path);
-    const agents = await client.call((sdk, options) => sdk.app.agents({ directory }, options));
+    await waitUntilLoaded(client, directory);
+    const location = { directory };
+    const { data } = await client.call((sdk, options) => sdk.agent.list({ location }, options));
     return {
-      agents: agents
+      agents: data
         .filter(({ hidden, mode }) => !hidden && mode !== 'subagent')
-        .map(({ name, description, model }) => ({
-          name,
+        .map(({ id, description, model }) => ({
+          name: id,
           description,
-          ...(model && { model: `${model.providerID}/${model.modelID}` }),
+          ...(model && { model: presentModel(model) }),
         })),
     };
   },
@@ -83,19 +98,22 @@ export const models = defineTool({
   }),
   async run({ directory: path, search = '' }, { client }) {
     const directory = await checkDirectory(client, path);
-    // Providers come with their API keys, so only pass on what is picked here.
-    const { providers, default: defaults } = await client.call((sdk, options) =>
-      sdk.config.providers({ directory }, options),
-    );
-    const models = providers.flatMap((provider) =>
-      Object.entries(provider.models).map(([id, { name, status, limit }]) => ({
-        model: `${provider.id}/${id}`,
-        name,
-        contextTokens: limit.context,
-        ...(status !== 'active' && { status }),
-        ...(defaults[provider.id] === id && { defaultOfProvider: true }),
-      })),
-    );
+    await waitUntilLoaded(client, directory);
+    const location = { directory };
+    const [{ data }, { data: standard }] = await Promise.all([
+      client.call((sdk, options) => sdk.model.list({ location }, options)),
+      client.call((sdk, options) => sdk.model.default({ location }, options)),
+    ]);
+    // Models come with the API key of their provider, so only pass on what is picked here.
+    const models = data
+      .filter(({ enabled }) => enabled)
+      .map((model) => ({
+        model: presentModel(model),
+        name: model.name,
+        contextTokens: model.limit.context,
+        ...(model.status !== 'active' && { status: model.status }),
+        ...(standard && presentModel(standard) === presentModel(model) && { default: true }),
+      }));
     const text = search.toLowerCase();
     const matches = models.filter(({ model, name }) => `${model} ${name}`.toLowerCase().includes(text));
     return {
@@ -108,20 +126,14 @@ export const models = defineTool({
 export const commands = defineTool({
   mode: ToolMode.ReadOnly,
   advanced: true,
-  description: 'List the slash commands and skills of a project, which a prompt can run with "command".',
+  description: 'List the slash commands of a project, which a prompt can run with "command".',
   input: z.object({ directory }),
   async run({ directory: path }, { client }) {
     const directory = await checkDirectory(client, path);
-    const commands = await client.call((sdk, options) => sdk.command.list({ directory }, options));
-    return {
-      commands: commands.map(({ name, description, source, agent, hints }) => ({
-        name,
-        description,
-        source,
-        ...(agent && { agent }),
-        ...(hints.length > 0 && { arguments: hints }),
-      })),
-    };
+    await waitUntilLoaded(client, directory);
+    const location = { directory };
+    const { data } = await client.call((sdk, options) => sdk.command.list({ location }, options));
+    return { commands: data.map(({ name, description }) => ({ name, description })) };
   },
 });
 
@@ -135,24 +147,29 @@ export const removeWorktree = defineTool({
   }),
   async run({ directory: path }, { client }) {
     const directory = await checkDirectory(client, path);
-    const project = await client.call((sdk, options) => sdk.project.current({ directory }, options));
-    // opencode deletes whatever directory it is given. Other clones of the repository are listed
-    // with the worktrees, so also check that this one is where opencode puts its own.
-    const own = directory.replaceAll('\\', '/').includes(`/worktree/${project.id}/`);
-    if (!own || !project.sandboxes.includes(directory)) {
+    const { project } = await getLocation(client, directory);
+    const projectID = project.id;
+    const worktrees = await client.call((sdk, options) => sdk.worktree.list({ projectID }, options));
+    // Other clones of the repository are listed too, but were not made with a strategy. Worktrees that
+    // someone made by hand may have one, so also check that this one is where opencode puts its own.
+    const own = worktrees.some((worktree) => worktree.directory === directory && worktree.strategy);
+    if (!own || !directory.replaceAll('\\', '/').includes('/opencode/worktree/')) {
       throw badRequest(`"${directory}" is not a worktree that opencode created`);
     }
-    const busy = Object.entries(await getStatuses(client, directory)).filter(([, status]) => isBusy(status));
+    const sessions = await Promise.all([...(await getActive(client))].map((id) => getSession(client, id)));
+    const busy = sessions.filter(({ location }) => location.directory === directory);
     if (busy.length > 0) {
       throw new ToolError({
         reason: 'Conflict',
-        message: `Sessions are still working in it: ${busy.map(([id]) => id).join(', ')}`,
+        message: `Sessions are still working in it: ${busy.map(({ id }) => id).join(', ')}`,
         hint: 'Wait for them or abort them first',
       });
     }
-    await client.call((sdk, options) =>
-      sdk.worktree.remove({ directory: project.worktree, worktreeRemoveInput: { directory } }, options),
-    );
+    const branch = await git(client, directory, 'branch', '--show-current');
+    await deleteWorktree(client, projectID, directory);
+    // opencode leaves the branch. Any other branch than the one made for the worktree is not ours to delete.
+    if (branch.startsWith('opencode/'))
+      await git(client, project.canonical, 'branch', '--quiet', '-D', branch);
     return { removed: directory };
   },
 });
