@@ -1,0 +1,36 @@
+{
+  "name": "@agent-tools/opencode-helpers",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Functions that take care of the longer processes on an opencode server.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration"
+  },
+  "dependencies": {
+    "@agent-tools/core": "workspace:*",
+    "@agent-tools/opencode": "workspace:*"
+  },
+  "peerDependencies": {
+    "@opencode-ai/sdk": "^1.19.6"
+  },
+  "devDependencies": {
+    "@opencode-ai/sdk": "^1.19.6"
+  }
+}
