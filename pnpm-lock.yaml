@@ -198,6 +198,19 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.5(@types/node@26.6.12))
 
+  helpers/opencode:
+    dependencies:
+      '@agent-tools/core':
+        specifier: workspace:*
+        version: link:../../lib/core
+      '@agent-tools/opencode':
+        specifier: workspace:*
+        version: link:../../tool/opencode
+    devDependencies:
+      '@opencode-ai/sdk':
+        specifier: ^1.19.6
+        version: 1.19.6
+
   lib/core:
     devDependencies:
       ai:

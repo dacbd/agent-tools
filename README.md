@@ -10,6 +10,14 @@ Reusable tools for agents built with the [Vercel AI SDK](https://ai-sdk.dev). Ea
 
 All of them take the same options: `mode` decides how much an agent may change (`read_only`, `operate`, `create` or `destructive`), and `advanced` offers more than the everyday tools.
 
+## Helpers
+
+Packages under `helpers/<name>` are for your own code rather than for agents: functions that take care of processes with many steps. They get everything they use from outside, such as an initialized client, as their first argument.
+
+| Helpers                      | What they do                                                                                   |
+| ---------------------------- | ---------------------------------------------------------------------------------------------- |
+| [opencode](helpers/opencode) | Get a coding session ready for a repository, whether the opencode server already has it or not |
+
 ## Development
 
 You need Node.js 22 or newer, [pnpm](https://pnpm.io) and [just](https://just.systems).
