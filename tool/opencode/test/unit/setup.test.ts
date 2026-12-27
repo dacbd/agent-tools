@@ -1,10 +1,9 @@
-import { createOpencodeClient as createOldClient } from '@opencode-ai/sdk/client';
-import { createOpencodeClient } from '@opencode-ai/sdk/v2/client';
+import { OpenCode } from '@opencode/client';
 import { asSchema } from 'ai';
 import { describe, expect, it } from 'vitest';
 import { OpencodeMode, type OpencodeToolsConfig, setupOpencodeTools } from '../../src/index.js';
 
-const client = createOpencodeClient({ baseUrl: 'http://opencode.example.com' });
+const client = OpenCode.make({ baseUrl: 'http://opencode.example.com' });
 const namesFor = (config: Partial<OpencodeToolsConfig> = {}) =>
   Object.keys(setupOpencodeTools({ client, ...config })).sort();
 
@@ -52,14 +51,10 @@ describe('setupOpencodeTools', () => {
     expect(() => namesFor({ mode: 'admin' as OpencodeMode })).toThrow('Invalid mode "admin"');
   });
 
-  it.each([undefined, {}, createOldClient({ baseUrl: 'http://opencode.example.com' })])(
-    'rejects a client that does not fit',
-    (client) => {
-      expect(() => setupOpencodeTools({ client: client as never })).toThrow(
-        'client must be an OpencodeClient',
-      );
-    },
-  );
+  const oldClient = { session: { list() {}, promptAsync() {} } };
+  it.each([undefined, {}, oldClient])('rejects a client that does not fit', (client) => {
+    expect(() => setupOpencodeTools({ client: client as never })).toThrow('client must be an OpenCodeClient');
+  });
 
   it('gives every tool a schema that model providers accept', async () => {
     const tools = setupOpencodeTools({ client, mode: 'destructive', advanced: true });

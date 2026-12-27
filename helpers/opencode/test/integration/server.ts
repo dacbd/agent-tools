@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { inject } from 'vitest';
@@ -25,6 +26,14 @@ export async function setupRemotes() {
     async createRemote(name: string): Promise<string> {
       await createProject(join(remotes, 'dacbd'), name);
       return `dacbd/${name}`;
+    },
+    /** Commits everything in a repository together with a new file, and returns the SHA. */
+    commit(directory: string, file: string): string {
+      writeFileSync(join(directory, file), 'x');
+      git(directory, 'add', '--all');
+      const identity = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com'];
+      git(directory, ...identity, 'commit', '--quiet', '--message=More');
+      return git(directory, 'rev-parse', 'HEAD').trim();
     },
     /** What the helpers need, with a root of its own. */
     createDeps: async () => ({ client, remoteUrl, root: await createDirectory('root') }),

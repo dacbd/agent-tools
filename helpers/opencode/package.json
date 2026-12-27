@@ -18,19 +18,19 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsdown",
+    "prepare": "pnpm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration"
   },
-  "dependencies": {
-    "@agent-tools/core": "workspace:*",
-    "@agent-tools/opencode": "workspace:*"
-  },
   "peerDependencies": {
-    "@opencode-ai/sdk": "^1.19.6"
+    "@opencode/client": "^2.6.7"
   },
   "devDependencies": {
-    "@opencode-ai/sdk": "^1.19.6"
+    "@agent-tools/core": "workspace:*",
+    "@agent-tools/opencode": "workspace:*",
+    "@opencode/client": "^2.6.7",
+    "tsdown": "^0.23.12"
   }
 }

@@ -1,14 +1,14 @@
 # @agent-tools/opencode
 
-Lets an agent put other coding agents to work: start sessions in the projects on an [opencode](https://opencode.ai) server, follow them, answer their questions and look at what they changed. Every tool makes specific calls with the official SDK; there is no shell, and nothing has to be installed next to the agent.
+Lets an agent put other coding agents to work: start sessions in the projects on an [opencode](https://opencode.ai) 2 server, follow them, answer their questions and look at what they changed. Every tool makes specific calls with the official client; there is no shell, and nothing has to be installed next to the agent.
 
 ```ts
 import { setupOpencodeTools } from '@agent-tools/opencode';
-import { createOpencodeClient } from '@opencode-ai/sdk/v2/client';
+import { OpenCode } from '@opencode/client';
 import { ToolLoopAgent } from 'ai';
 
 const credentials = Buffer.from(`opencode:${process.env.OPENCODE_SERVER_PASSWORD}`).toString('base64');
-const client = createOpencodeClient({
+const client = OpenCode.make({
   baseUrl: 'https://opencode.example.com',
   headers: { Authorization: `Basic ${credentials}` },
 });
@@ -27,13 +27,13 @@ const { text } = await agent.generate({
 
 Run the server with `OPENCODE_SERVER_PASSWORD=… opencode serve --hostname 0.0.0.0`. One server is enough for all projects on a machine. For several machines, call `setupOpencodeTools` for each and give the tools of each its own prefix.
 
-Import the client from `@opencode-ai/sdk/v2/client`. The one in the main entry point of the SDK has the same name, but lacks some of the API; it is refused.
+This needs version 2 of opencode and its client, `@opencode/client`. The client of `@opencode-ai/sdk` is for the API of version 1; it is refused.
 
 ## Configuration
 
 | Option     | Default       |                                               |
 | ---------- | ------------- | --------------------------------------------- |
-| `client`   | required      | An `OpencodeClient` with the server's address |
+| `client`   | required      | An `OpenCodeClient` with the server's address |
 | `mode`     | `'read_only'` | How much the agent may do                     |
 | `advanced` | `false`       | Offer more than the everyday tools            |
 
@@ -54,7 +54,7 @@ Tool names start with `opencode_`, as in `opencode_session_start`.
 
 | State         | Meaning                                                                   |
 | ------------- | ------------------------------------------------------------------------- |
-| `working`     | Busy, or retrying after an error of the model provider                    |
+| `working`     | Busy, waiting for a subagent, or retrying after a provider error          |
 | `needs_input` | Waiting for a permission or an answer, and doing nothing until it gets it |
 | `finished`    | Done, with the result in `lastReply`                                      |
 | `failed`      | Ended by an error                                                         |
@@ -62,6 +62,8 @@ Tool names start with `opencode_`, as in `opencode_session_start`.
 | `new`         | Not prompted yet                                                          |
 
 Sessions in the same project share its files. Pass `worktree` to have a session work in a Git worktree with a branch of its own.
+
+Subagents have sessions of their own and work in the background. A session is `working` until all of them are done, and aborting it stops them too. What a subagent asks for is listed with the ID of its own session, which is where the answer goes.
 
 ## Results
 
@@ -79,4 +81,4 @@ opencode accepts prompts for directories, agents and models that do not exist, a
 
 ## Tests
 
-`just test opencode` runs the unit tests. `just test-integration opencode` runs the tools against a real opencode 1.19 server, which is downloaded to `.cache` on first use (Linux and macOS). It has its own home directory and a scripted stand-in for the model, so no account is used and no tokens are spent.
+`just test opencode` runs the unit tests. `just test-integration opencode` runs the tools against a real opencode 2.6 server, which is downloaded to `.cache` on first use (Linux and macOS). It has its own home directory and a scripted stand-in for the model, so no account is used and no tokens are spent.

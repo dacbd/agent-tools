@@ -1,14 +1,17 @@
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 /**
  * A stand-in for a model provider, so that no tokens are spent and every run
  * goes the same way. A prompt says what the coding agent should do, one step
  * per line, each a JSON value: a string is said, `{ "tool": name, … }` is
  * called with the rest as its input, `{ "fail": message }` is a provider error,
- * and `{ "hang": true }` never finishes.
+ * with a `status` of 503 one that is worth a retry, and `{ "hang": true }`
+ * never finishes.
  */
-export type Step = string | ({ tool: string } & Record<string, unknown>) | { fail: string } | { hang: true };
+export type Step =
+  string | ({ tool: string } & Record<string, unknown>) | { fail: string; status?: number } | { hang: true };
 
 export const script = (...steps: Step[]) => steps.map((step) => JSON.stringify(step)).join('\n');
 
@@ -21,7 +24,7 @@ export async function startModel() {
   const server = createServer(async (request, response) => {
     const chunks = await request.toArray();
     const body = JSON.parse(Buffer.concat(chunks).toString());
-    respond(response, body.messages, body.tools !== undefined);
+    await respond(response, body.messages, body.tools !== undefined);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
@@ -33,15 +36,17 @@ export async function startModel() {
   };
 }
 
-function respond(response: ServerResponse, messages: Message[], hasTools: boolean) {
+async function respond(response: ServerResponse, messages: Message[], hasTools: boolean) {
   const last = messages.findLastIndex(({ role }) => role === 'user');
   // opencode asks for a title and for summaries without offering tools.
   const steps: Step[] = hasTools ? parse(messages[last]) : ['A generated title'];
   const done = messages.slice(last + 1).filter(({ role }) => role === 'assistant').length;
   const step = steps[done] ?? 'Done.';
+  // Such as when a subagent reports back. A real model does not answer at once either.
+  if (steps.length === 0) await sleep(500);
 
   if (typeof step === 'object' && 'fail' in step) {
-    response.writeHead(400, { 'Content-Type': 'application/json' });
+    response.writeHead(Number(step.status ?? 400), { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ error: { message: step.fail, type: 'invalid_request_error' } }));
     return;
   }

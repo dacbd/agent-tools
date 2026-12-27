@@ -32,11 +32,10 @@ export async function setupProject(name: string) {
     },
     /** Creates a session in which the coding agent has to ask before it runs commands. */
     async startRestricted(steps: Step[]): Promise<string> {
-      const permission = [{ permission: 'bash', pattern: '*', action: 'ask' as const }];
-      const { data } = await client.session.create({ directory, permission });
-      if (!data) throw new Error('No session was created');
-      await ok('opencode_session_prompt', { sessionID: data.id, prompt: script(...steps) });
-      return data.id;
+      const permissions = [{ action: 'shell', resource: '*', effect: 'ask' as const }];
+      const { id } = await client.session.create({ location: { directory }, permissions });
+      await ok('opencode_session_prompt', { sessionID: id, prompt: script(...steps) });
+      return id;
     },
   };
 }

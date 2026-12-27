@@ -14,9 +14,9 @@ All of them take the same options: `mode` decides how much an agent may change (
 
 Packages under `helpers/<name>` are for your own code rather than for agents: functions that take care of processes with many steps. They get everything they use from outside, such as an initialized client, as their first argument.
 
-| Helpers                      | What they do                                                                                   |
-| ---------------------------- | ---------------------------------------------------------------------------------------------- |
-| [opencode](helpers/opencode) | Get a coding session ready for a repository, whether the opencode server already has it or not |
+| Helpers                      | What they do                                                                                                   |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| [opencode](helpers/opencode) | Run coding agents on a repository in worktrees of their own, whether the opencode server already has it or not |
 
 ## Development
 

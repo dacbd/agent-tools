@@ -9,7 +9,7 @@ beforeAll(async () => {
   project = await setupProject('input');
 });
 
-const touch = (file: string) => ({ tool: 'bash', command: `touch ${file}`, description: 'Create a file' });
+const touch = (file: string) => ({ tool: 'shell', command: `touch ${file}` });
 
 describe('permissions', () => {
   it('approves a request once', async () => {
@@ -20,9 +20,9 @@ describe('permissions', () => {
     expect(permissions).toEqual([
       {
         permissionID: expect.stringMatching(/^per_/),
-        permission: 'bash',
+        sessionID,
+        permission: 'shell',
         patterns: ['touch one'],
-        details: { command: 'touch one' },
       },
     ]);
     const { permissionID } = permissions[0];
@@ -55,19 +55,20 @@ describe('permissions', () => {
   });
 
   it('finds what a subagent is waiting for', async () => {
-    const { ok, start, wait } = project;
-    const prompt = script({ tool: 'read', filePath: '/etc/hostname' }, 'Read it');
+    const { directory, ok, start, wait } = project;
+    // By default, opencode only asks before it reads files like this one.
+    const prompt = script({ tool: 'read', path: join(directory, '.env') }, 'Read it');
     const id = await start([
-      { tool: 'task', description: 'Look', prompt, subagent_type: 'general' },
-      // Aborting ends the subagent first, so the session itself may get to its next step.
+      { tool: 'subagent', agent: 'general', description: 'Look', prompt },
+      // Subagents work in the background, so the session itself gets to its next step.
       { hang: true },
     ]);
     const other = await start([{ hang: true }]);
     const { permissions } = await wait(id);
-    expect(permissions).toMatchObject([{ permission: 'external_directory', patterns: ['/etc/*'] }]);
+    expect(permissions).toMatchObject([{ permission: 'read', patterns: [expect.stringContaining('.env')] }]);
+    expect(permissions[0].sessionID).not.toBe(id);
     expect(await ok('opencode_session_get', { sessionID: other })).toMatchObject({ state: 'working' });
 
-    // The request of the subagent stays listed after this, but is not waited for any more.
     expect(await ok('opencode_session_abort', { sessionID: id })).toMatchObject({ state: 'stopped' });
     await ok('opencode_session_abort', { sessionID: other });
   });
@@ -103,6 +104,6 @@ describe('questions', () => {
     expect(messages[1].tools[0].output).toMatch(/Blue.*Something longer/s);
 
     const error = await fail('opencode_question_answer', { sessionID, questionID, answers });
-    expect(error.reason).toBe('NotFound');
+    expect(error.message).toMatch(/not waiting/);
   });
 });
