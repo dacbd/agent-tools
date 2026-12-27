@@ -58,11 +58,11 @@ async function findExisting(api: OpencodeApi, repo: string, target: CloneTarget)
 
 async function clone(api: OpencodeApi, repo: string, target: CloneTarget): Promise<void> {
   // If another call starts at the same moment, Git refuses the second clone, and this waits for the first.
-  await runClone(api, target);
+  const exitCode = await runClone(api, target);
   if (await hasCheckout(api, target.directory, target.url)) return;
   throw new ToolError({
     reason: 'CloneFailed',
-    message: `The server could not clone ${repo}`,
+    message: `The server could not clone ${repo}: git exited with code ${exitCode}`,
     hint: 'Usually the repository does not exist or the server has no access to it. Run git clone as the user of the server to see the reason',
   });
 }

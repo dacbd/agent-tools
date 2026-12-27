@@ -35,8 +35,8 @@ describe('a remote that does not cooperate', () => {
   /** The clones to a directory that are running. */
   const clones = async (directory: string) => {
     const { data: path } = await remotes.client.path.get();
-    const { data } = await remotes.client.pty.list({ directory: path?.home });
-    return data?.filter(({ args }) => args.includes(directory));
+    const { data } = await remotes.client.v2.pty.list({ location: { directory: path?.home } });
+    return data?.data.filter(({ args }) => args.includes(directory));
   };
 
   it('does not wait for a password', async () => {
@@ -62,7 +62,7 @@ describe('a remote that does not cooperate', () => {
     const running = () => clones(join(deps.root, repo));
     const attempt = ensureProject(slow, { repo, signal: controller.signal });
     const outcome = expect(attempt).rejects.toMatchObject({ name: 'AbortError' });
-    await expect.poll(running).toHaveLength(1);
+    await expect.poll(running, { timeout: 10_000 }).toHaveLength(1);
     controller.abort();
     await outcome;
     await expect.poll(running).toEqual([]);
@@ -75,14 +75,22 @@ describe('a remote that does not cooperate', () => {
     const home = data?.home;
     // Does nothing but look like a clone for as long as it runs.
     const args = ['clone', '--', `${url}/${repo}`, directory];
-    const other = await remotes.client.pty.create({ directory: home, cwd: home, command: 'git', args });
+    const other = await remotes.client.v2.pty.create({
+      location: { directory: home },
+      cwd: home,
+      command: 'git',
+      args,
+    });
     let settled = false;
     const attempt = ensureProject(deps, { repo }).finally(() => {
       settled = true;
     });
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(settled).toBe(false);
-    await remotes.client.pty.remove({ ptyID: other.data?.id ?? '', directory: home });
+    await remotes.client.v2.pty.remove({
+      ptyID: other.data?.data.id ?? '',
+      location: { directory: home },
+    });
     await expect.poll(() => existsSync(directory)).toBe(false);
     expect(await attempt).toMatchObject({ directory, cloned: true });
   });

@@ -14,7 +14,7 @@ export async function checkDirectory(client: OpencodeApi, path: string): Promise
   }
   const directory = path.replace(/(?<=[^:])[\\/]+$/, '');
   try {
-    await client.call((sdk, options) => sdk.file.list({ directory, path: '' }, options));
+    await client.call((sdk, options) => sdk.v2.fs.list({ location: { directory }, path: '' }, options));
   } catch (error) {
     if (!(error instanceof ToolError) || error.details.reason !== 'UnknownError') throw error;
     throw new ToolError({

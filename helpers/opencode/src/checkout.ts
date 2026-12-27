@@ -1,6 +1,6 @@
 import { ToolError } from '@agent-tools/core';
 import type { OpencodeApi } from '@agent-tools/opencode/api';
-import type { FileNode } from '@opencode-ai/sdk/v2/client';
+import type { FileSystemEntry } from '@opencode-ai/sdk/v2/client';
 import { isSameRemote, originOf } from './remote.js';
 
 export function splitPath(path: string): { parent: string; name: string } {
@@ -22,7 +22,7 @@ export async function hasCheckout(api: OpencodeApi, directory: string, url: stri
   const files = await list(api, parent, name);
   if (files.length === 0) return false;
 
-  const origin = files.some((file) => file.name === '.git' && file.type === 'directory')
+  const origin = files.some(({ path, type }) => path === `${name}/.git/` && type === 'directory')
     ? originOf(await read(api, parent, `${name}/.git/config`))
     : undefined;
   if (!origin || !isSameRemote(origin, url)) {
@@ -35,7 +35,7 @@ export async function hasCheckout(api: OpencodeApi, directory: string, url: stri
 
   // Git writes the index last, so without it the files are not all there.
   const gitFiles = await list(api, parent, `${name}/.git`);
-  if (!gitFiles.some((file) => file.name === 'index')) {
+  if (!gitFiles.some(({ path }) => path === `${name}/.git/index`)) {
     throw new ToolError({
       reason: 'Incomplete',
       message: `The clone in "${directory}" has no files checked out`,
@@ -85,8 +85,10 @@ async function exists(api: OpencodeApi, directory: string, path: string): Promis
   }
 }
 
-function list(api: OpencodeApi, directory: string, path: string): Promise<FileNode[]> {
-  return api.call((sdk, options) => sdk.file.list({ directory, path }, options));
+/** The paths are relative to `directory`, and those of directories end with a slash. */
+async function list(api: OpencodeApi, directory: string, path: string): Promise<FileSystemEntry[]> {
+  const request = { location: { directory }, path };
+  return (await api.call((sdk, options) => sdk.v2.fs.list(request, options))).data;
 }
 
 async function read(api: OpencodeApi, directory: string, path: string): Promise<string> {

@@ -36,7 +36,9 @@ describe('ensureProject', () => {
   it('clones a repository once', async () => {
     const repo = await server.createRemote('fresh');
     const directory = join(deps.root, repo);
+    const stopFirst = await watchClones(directory);
     const first = await ensureProject(deps, { repo });
+    expect(await stopFirst()).toBe(1);
     expect(first).toEqual({ repo, directory, projectID: expect.any(String), cloned: true });
     expect(first.projectID).not.toBe('global');
     expect(existsSync(join(directory, 'README.md'))).toBe(true);
@@ -103,7 +105,7 @@ describe('ensureProject', () => {
   it('says so when there is no such repository', async () => {
     const repo = 'dacbd/missing';
     await expect(ensureProject(deps, { repo })).rejects.toMatchObject({
-      details: { reason: 'CloneFailed', message: expect.stringContaining('could not clone dacbd/missing') },
+      details: { reason: 'CloneFailed', message: expect.stringContaining('git exited with code 128') },
     });
     expect(existsSync(join(deps.root, repo))).toBe(false);
   });

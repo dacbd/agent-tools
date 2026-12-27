@@ -21,24 +21,29 @@ const ENV = {
 };
 
 /**
- * Runs `git clone` on the server and returns once it has ended, whether it
- * worked or not. opencode has no call for this, but its terminals can run a
- * program directly, without a shell.
+ * Runs `git clone` on the server and returns its exit code. If someone else is
+ * cloning to the same directory, it also waits for that. opencode has no call
+ * for cloning, but its terminals can run a program directly, without a shell.
  */
-export async function runClone(api: OpencodeApi, target: CloneTarget): Promise<void> {
+export async function runClone(api: OpencodeApi, target: CloneTarget): Promise<number | undefined> {
+  const location = { directory: target.home };
   const ptyID = await startClone(api, target);
   try {
-    // There is an event with the exit code, but it does not always arrive when the server is busy.
     await waitForClones(api, target);
-  } catch (error) {
-    await stopClone(api, ptyID, target.home);
-    throw error;
+    const { data } = await api.call((sdk, options) => sdk.v2.pty.get({ ptyID, location }, options));
+    return data.exitCode;
+  } finally {
+    // Terminals are kept until they are removed. If Git is still running, this stops it, and it deletes
+    // what it has cloned so far. That also has to work after the caller has aborted, and what happened
+    // before matters more than an error from this.
+    const detached = api.withSignal(undefined);
+    await detached.call((sdk, options) => sdk.v2.pty.remove({ ptyID, location }, options)).catch(() => {});
   }
 }
 
 async function startClone(api: OpencodeApi, { url, directory, home }: CloneTarget): Promise<string> {
   const request = {
-    directory: home,
+    location: { directory: home },
     cwd: home,
     title: `Cloning to ${directory}`,
     command: 'git',
@@ -46,7 +51,7 @@ async function startClone(api: OpencodeApi, { url, directory, home }: CloneTarge
     env: ENV,
   };
   try {
-    return (await api.call((sdk, options) => sdk.pty.create(request, options))).id;
+    return (await api.call((sdk, options) => sdk.v2.pty.create(request, options))).data.id;
   } catch (error) {
     if (!(error instanceof ToolError) || error.details.reason !== 'UnknownError') throw error;
     throw new ToolError({
@@ -58,18 +63,13 @@ async function startClone(api: OpencodeApi, { url, directory, home }: CloneTarge
   }
 }
 
-/** Git deletes what it has cloned so far when it is stopped. */
-async function stopClone(api: OpencodeApi, ptyID: string, directory: string): Promise<void> {
-  // This also has to work after the caller has aborted. The error that led here matters more than one from this.
-  const detached = api.withSignal(undefined);
-  await detached.call((sdk, options) => sdk.pty.remove({ ptyID, directory }, options)).catch(() => {});
-}
-
 /** Waits until nobody is cloning to the directory. */
 export async function waitForClones(api: OpencodeApi, target: CloneTarget): Promise<void> {
   const { directory, home, timeoutSeconds } = target;
   const { done } = await pollUntil(timeoutSeconds, api.signal, async () => {
-    const terminals = await api.call((sdk, options) => sdk.pty.list({ directory: home }, options));
+    const { data: terminals } = await api.call((sdk, options) =>
+      sdk.v2.pty.list({ location: { directory: home } }, options),
+    );
     const cloning = terminals.some(
       ({ command, args, status }) =>
         status === 'running' && command === 'git' && args[0] === 'clone' && args.at(-1) === directory,
